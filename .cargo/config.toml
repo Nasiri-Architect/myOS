@@ -1,0 +1,9 @@
+# .cargo/config.toml
+[alias]
+xtask = "run --package xtask --"
+
+# Target rustflags (such as `-C code-model=kernel` for the higher-half kernel vs
+# default `small` code model for user-space ELF binaries) are passed per invocation
+# by `xtask` so kernel and user crates do not collide on `x86_64-unknown-none`.
+[target.x86_64-unknown-none]
+linker = "rust-lld"

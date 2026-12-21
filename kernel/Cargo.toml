@@ -1,0 +1,16 @@
+# kernel/Cargo.toml
+[package]
+name = "myos-kernel"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "myos-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+myos-abi = { path = "../abi" }

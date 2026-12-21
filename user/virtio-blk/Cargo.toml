@@ -1,0 +1,18 @@
+# user/virtio-blk/Cargo.toml
+[package]
+name = "myos-virtio-blk"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "myos-virtio-blk"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+userlib = { path = "../../userlib" }
+virtio = { path = "../../virtio" }

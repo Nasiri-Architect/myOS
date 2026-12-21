@@ -1,0 +1,17 @@
+# user/server/Cargo.toml
+[package]
+name = "myos-server"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "myos-server"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+userlib = { path = "../../userlib" }

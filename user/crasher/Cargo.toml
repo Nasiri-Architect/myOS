@@ -1,0 +1,17 @@
+# user/crasher/Cargo.toml
+[package]
+name = "myos-crasher"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "myos-crasher"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+userlib = { path = "../../userlib" }

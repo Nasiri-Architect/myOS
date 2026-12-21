@@ -1,0 +1,45 @@
+# Cargo.toml
+[workspace]
+resolver = "3"
+members = [
+    "abi",
+    "boot",
+    "kernel",
+    "virtio",
+    "cowfs-core",
+    "userlib",
+    "fslib",
+    "user/init",
+    "user/server",
+    "user/client",
+    "user/rogue",
+    "user/crasher",
+    "user/pci-bus",
+    "user/virtio-blk",
+    "user/cowfs",
+    "user/fs-test",
+    "xtask",
+]
+default-members = [
+    "abi",
+    "cowfs-core",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+authors = ["MyOS Contributors"]
+license = "Apache-2.0"
+publish = false
+
+[profile.dev]
+opt-level = 0
+debug = true
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "none"

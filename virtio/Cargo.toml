@@ -1,0 +1,14 @@
+# virtio/Cargo.toml
+[package]
+name = "virtio"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]

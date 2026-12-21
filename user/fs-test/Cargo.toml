@@ -1,0 +1,18 @@
+# user/fs-test/Cargo.toml
+[package]
+name = "myos-fs-test"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "myos-fs-test"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+fslib = { path = "../../fslib" }
+userlib = { path = "../../userlib" }

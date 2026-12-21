@@ -1,0 +1,126 @@
+# .github/workflows/ci-release.yml
+name: CI and Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install QEMU and OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf
+
+      - name: Install Rust nightly toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          components: rust-src, llvm-tools
+          targets: x86_64-unknown-uefi, x86_64-unknown-none
+
+      - name: Validate version matches git tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          WS_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          echo "Tag version: ${TAG_VERSION}, Workspace version: ${WS_VERSION}"
+          if [ "${TAG_VERSION}" != "${WS_VERSION}" ]; then
+            echo "Error: tag version does not match Cargo.toml workspace version."
+            exit 1
+          fi
+
+      - name: Run host unit tests (ABI, cowfs-core, xtask)
+        run: cargo test --workspace
+
+      - name: Build and package UEFI GPT image (ESP + cowfs)
+        run: cargo xtask package --release
+
+      - name: Smoke test first boot (Phase 2 + Phase 3 storage tests)
+        run: |
+          set +e
+          timeout 45s cargo xtask run --release --headless > target/serial-boot1.log 2>&1
+          EXIT_CODE=$?
+          set -e
+          cat target/serial-boot1.log
+          if [ "${EXIT_CODE}" -ne 0 ] && [ "${EXIT_CODE}" -ne 124 ]; then
+            echo "QEMU boot 1 exited unexpectedly with code ${EXIT_CODE}"
+            exit 1
+          fi
+          grep -q "IPC echo OK" target/serial-boot1.log
+          grep -q "ALL 6 unauthorized capability checks rejected" target/serial-boot1.log
+          grep -q "ALL PHASE 3 TESTS: PASS" target/serial-boot1.log
+
+      - name: Smoke test reboot persistence on existing disk image
+        run: |
+          set +e
+          timeout 45s cargo xtask run-existing --release --headless > target/serial-boot2.log 2>&1
+          EXIT_CODE=$?
+          set -e
+          cat target/serial-boot2.log
+          if [ "${EXIT_CODE}" -ne 0 ] && [ "${EXIT_CODE}" -ne 124 ]; then
+            echo "QEMU boot 2 exited unexpectedly with code ${EXIT_CODE}"
+            exit 1
+          fi
+          grep -q "PERSISTENCE TEST (REBOOT): PASS" target/serial-boot2.log
+
+      - name: Re-package clean disk image for release artifact
+        run: cargo xtask format-disk --release
+
+      - name: Generate SHA-256 checksum
+        run: |
+          cd dist
+          sha256sum MyOS-*-UEFI-x86_64.img > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyOS-UEFI-x86_64
+          path: |
+            dist/MyOS-*-UEFI-x86_64.img
+            dist/SHA256SUMS.txt
+
+  release:
+    needs: build-and-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: MyOS-UEFI-x86_64
+          path: dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: MyOS ${{ github.ref_name }}
+          body_path: CHANGELOG.md
+          files: |
+            dist/MyOS-*-UEFI-x86_64.img
+            dist/SHA256SUMS.txt
+          fail_on_unmatched_files: true

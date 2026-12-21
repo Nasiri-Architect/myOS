@@ -1,0 +1,19 @@
+# user/cowfs/Cargo.toml
+[package]
+name = "myos-cowfs"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "myos-cowfs"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+cowfs-core = { path = "../../cowfs-core" }
+myos-abi = { path = "../../abi" }
+userlib = { path = "../../userlib" }

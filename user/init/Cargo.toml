@@ -1,0 +1,17 @@
+# user/init/Cargo.toml
+[package]
+name = "myos-init"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "myos-init"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+userlib = { path = "../../userlib" }

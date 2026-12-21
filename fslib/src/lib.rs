@@ -1,0 +1,152 @@
+// fslib/src/lib.rs
+#![no_std]
+
+//! Tiny native client library for `cowfs` admin and per-volume capability endpoints.
+
+use myos_abi::fs;
+use userlib::{CAP_NONE, ipc_call};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FsStatsMsg {
+    pub allocated_blocks: u64,
+    pub hash_entries: u64,
+    pub volume_count: u64,
+    pub total_blocks: u64,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct VolUsageMsg {
+    pub used_bytes: u64,
+    pub quota_bytes: u64,
+    pub file_count: u64,
+}
+
+pub fn create_volume(admin_ep: u32, quota_bytes: u64) -> Result<u64, u64> {
+    let r = ipc_call(admin_ep, fs::LABEL_CREATE_VOL, quota_bytes, 0, 0, CAP_NONE, CAP_NONE)
+        .map_err(|_| fs::FS_ERR_IO)?;
+    if r.label == fs::FS_OK {
+        Ok(r.w0)
+    } else {
+        Err(r.label)
+    }
+}
+
+pub fn open_volume(admin_ep: u32, vol_id: u64, dst_cap_slot: u32) -> Result<(), u64> {
+    let r = ipc_call(admin_ep, fs::LABEL_OPEN_VOL, vol_id, 0, 0, CAP_NONE, dst_cap_slot)
+        .map_err(|_| fs::FS_ERR_IO)?;
+    if r.label == fs::FS_OK && r.cap_transferred {
+        Ok(())
+    } else if r.label == fs::FS_OK {
+        Err(fs::FS_ERR_IO)
+    } else {
+        Err(r.label)
+    }
+}
+
+pub fn delete_volume(admin_ep: u32, vol_id: u64) -> Result<(), u64> {
+    let r = ipc_call(admin_ep, fs::LABEL_DELETE_VOL, vol_id, 0, 0, CAP_NONE, CAP_NONE)
+        .map_err(|_| fs::FS_ERR_IO)?;
+    if r.label == fs::FS_OK { Ok(()) } else { Err(r.label) }
+}
+
+pub fn scan_stats(admin_ep: u32) -> Result<FsStatsMsg, u64> {
+    let r = ipc_call(admin_ep, fs::LABEL_SCAN_STATS, 0, 0, 0, CAP_NONE, CAP_NONE)
+        .map_err(|_| fs::FS_ERR_IO)?;
+    if r.label == fs::FS_OK {
+        Ok(FsStatsMsg {
+            allocated_blocks: r.w0,
+            hash_entries: r.w1,
+            volume_count: r.w2 & 0xFFFF_FFFF,
+            total_blocks: r.w2 >> 32,
+        })
+    } else {
+        Err(r.label)
+    }
+}
+
+pub fn write_file(vol_ep: u32, shm_va: u64, name: &str, data: &[u8]) -> Result<(), u64> {
+    if name.len() > fs::MAX_NAME_LEN || data.len() > fs::MAX_DATA_LEN {
+        return Err(fs::FS_ERR_INVALID_PATH);
+    }
+    // SAFETY: Caller maps the shared-memory transfer window RW at `shm_va`.
+    unsafe {
+        let base = shm_va as *mut u8;
+        core::ptr::copy_nonoverlapping(name.as_ptr(), base.add(fs::NAME_OFF), name.len());
+        core::ptr::copy_nonoverlapping(data.as_ptr(), base.add(fs::DATA_OFF), data.len());
+    }
+    let r = ipc_call(
+        vol_ep,
+        fs::LABEL_VOL_WRITE,
+        name.len() as u64,
+        data.len() as u64,
+        0,
+        CAP_NONE,
+        CAP_NONE,
+    )
+    .map_err(|_| fs::FS_ERR_IO)?;
+    if r.label == fs::FS_OK { Ok(()) } else { Err(r.label) }
+}
+
+pub fn read_file(vol_ep: u32, shm_va: u64, name: &str, out: &mut [u8]) -> Result<usize, u64> {
+    if name.len() > fs::MAX_NAME_LEN {
+        return Err(fs::FS_ERR_INVALID_PATH);
+    }
+    let max_len = out.len().min(fs::MAX_DATA_LEN);
+    // SAFETY: Caller maps SHM RW at `shm_va`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            (shm_va as *mut u8).add(fs::NAME_OFF),
+            name.len(),
+        );
+    }
+    let r = ipc_call(
+        vol_ep,
+        fs::LABEL_VOL_READ,
+        name.len() as u64,
+        max_len as u64,
+        0,
+        CAP_NONE,
+        CAP_NONE,
+    )
+    .map_err(|_| fs::FS_ERR_IO)?;
+    if r.label != fs::FS_OK {
+        return Err(r.label);
+    }
+    let got = (r.w0 as usize).min(max_len);
+    // SAFETY: Server wrote `got` bytes into SHM at `DATA_OFF`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (shm_va as *const u8).add(fs::DATA_OFF),
+            out.as_mut_ptr(),
+            got,
+        );
+    }
+    Ok(got)
+}
+
+pub fn snapshot(vol_ep: u32) -> Result<(), u64> {
+    let r = ipc_call(vol_ep, fs::LABEL_VOL_SNAPSHOT, 0, 0, 0, CAP_NONE, CAP_NONE)
+        .map_err(|_| fs::FS_ERR_IO)?;
+    if r.label == fs::FS_OK { Ok(()) } else { Err(r.label) }
+}
+
+pub fn rollback(vol_ep: u32) -> Result<(), u64> {
+    let r = ipc_call(vol_ep, fs::LABEL_VOL_ROLLBACK, 0, 0, 0, CAP_NONE, CAP_NONE)
+        .map_err(|_| fs::FS_ERR_IO)?;
+    if r.label == fs::FS_OK { Ok(()) } else { Err(r.label) }
+}
+
+pub fn usage(vol_ep: u32) -> Result<VolUsageMsg, u64> {
+    let r = ipc_call(vol_ep, fs::LABEL_VOL_USAGE, 0, 0, 0, CAP_NONE, CAP_NONE)
+        .map_err(|_| fs::FS_ERR_IO)?;
+    if r.label == fs::FS_OK {
+        Ok(VolUsageMsg {
+            used_bytes: r.w0,
+            quota_bytes: r.w1,
+            file_count: r.w2,
+        })
+    } else {
+        Err(r.label)
+    }
+}

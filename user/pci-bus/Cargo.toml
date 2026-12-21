@@ -1,0 +1,18 @@
+# user/pci-bus/Cargo.toml
+[package]
+name = "myos-pci-bus"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "myos-pci-bus"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+userlib = { path = "../../userlib" }
+virtio = { path = "../../virtio" }
