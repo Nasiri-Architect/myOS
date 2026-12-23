@@ -3,10 +3,7 @@
 #![no_main]
 
 //! Per-app sandboxed WebAssembly host process (`wasmi =2.0.6`, `no_std` + `alloc`).
-//!
-//! Enforces strict capability checks on every host import: ungranted capabilities
-//! return `ERR_UNSUPPORTED (-1)` identically to nonexistent features so apps cannot
-//! even discover denied resources.
+//! Requests its own private `cowfs` and `portal` SHM buffers over its badged endpoints.
 
 extern crate alloc;
 
@@ -27,7 +24,6 @@ const ERR_UNSUPPORTED: i32 = -1;
 const ERR_NOT_FOUND: i32 = -2;
 const ERR_QUOTA: i32 = -3;
 const ERR_INVALID: i32 = -4;
-
 const FUEL_PER_CALL: u64 = 5_000_000;
 
 #[global_allocator]
@@ -413,6 +409,52 @@ fn register_host_api(linker: &mut Linker<HostState>) {
         .unwrap();
 }
 
+fn bind_private_portal_shm() -> bool {
+    let Ok(r) = ipc_call(
+        wasm_host::SLOT_PORTAL_EP,
+        portal::LABEL_GET_SHM,
+        0,
+        0,
+        0,
+        CAP_NONE,
+        wasm_host::SLOT_PORTAL_SHM,
+    ) else {
+        return false;
+    };
+    if r.label != 0 || !r.cap_transferred {
+        return false;
+    }
+    mem_map(
+        wasm_host::SLOT_SELF,
+        wasm_host::SLOT_PORTAL_SHM,
+        portal::SHM_VA,
+        rights::READ | rights::WRITE,
+    ) == 0
+}
+
+fn bind_private_vol_shm() -> bool {
+    let Ok(r) = ipc_call(
+        wasm_host::SLOT_VOL_EP,
+        fs::LABEL_VOL_GET_SHM,
+        0,
+        0,
+        0,
+        CAP_NONE,
+        wasm_host::SLOT_FS_SHM,
+    ) else {
+        return false;
+    };
+    if r.label != fs::FS_OK || !r.cap_transferred {
+        return false;
+    }
+    mem_map(
+        wasm_host::SLOT_SELF,
+        wasm_host::SLOT_FS_SHM,
+        fs::FS_SHM_VA,
+        rights::READ | rights::WRITE,
+    ) == 0
+}
+
 fn wasm_host_main(arg0: u64) -> i64 {
     let t_start = rdtsc();
     let granted_mask = (arg0 & 0xFFFF_FFFF) as u32;
@@ -454,20 +496,9 @@ fn wasm_host_main(arg0: u64) -> i64 {
         }
     };
 
-    let has_vol = (granted_mask & perm::STORAGE) != 0
-        && mem_map(
-            wasm_host::SLOT_SELF,
-            wasm_host::SLOT_FS_SHM,
-            fs::FS_SHM_VA,
-            rights::READ | rights::WRITE,
-        ) == 0;
-    let has_portal = (granted_mask & perm::PORTAL) != 0
-        && mem_map(
-            wasm_host::SLOT_SELF,
-            wasm_host::SLOT_PORTAL_SHM,
-            portal::SHM_VA,
-            rights::READ | rights::WRITE,
-        ) == 0;
+    // Fetch private per-client SHM buffers directly over the badged endpoints (P0-1).
+    let has_vol = (granted_mask & perm::STORAGE) != 0 && bind_private_vol_shm();
+    let has_portal = (granted_mask & perm::PORTAL) != 0 && bind_private_portal_shm();
 
     let first = ipc_call(
         wasm_host::SLOT_COMP_EP,
@@ -597,7 +628,6 @@ fn wasm_host_main(arg0: u64) -> i64 {
             }
             frame_cycles_sum = frame_cycles_sum.saturating_add(rdtsc().saturating_sub(t0));
             frames += 1;
-            // Log sparsely so fast idle frame loops do not saturate COM1 serial output.
             if frames == 1 || frames == 1000 || frames.is_multiple_of(50_000) {
                 uprintln!(
                     "[wasm-host] '{}' frames={frames} avg_frame_cycles={}",

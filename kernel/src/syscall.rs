@@ -520,8 +520,6 @@ fn sys_proc_spawn(f: &mut SyscallFrame) {
     };
 
     let elf_bytes = mem_obj.read_all();
-    // Cap child frame quota at 16,384 pages (64 MiB) so the 1920x1080 compositor can
-    // allocate four ~8 MiB client shared-memory surfaces (8,100 pages total).
     let (new_pid, entry_va, stack_top) =
         match task::create_user_process(&elf_bytes, quota_pages.min(16_384)) {
             Ok(res) => res,
@@ -536,6 +534,25 @@ fn sys_proc_spawn(f: &mut SyscallFrame) {
     f.rdi = entry_va;
     f.rsi = stack_top;
     ok_ret(f);
+}
+
+fn sys_proc_kill(f: &mut SyscallFrame) {
+    let proc_slot = f.rdi as u32;
+    let exit_code = f.rsi as i64;
+    let (caller_pid, _) = task::current_ids();
+    let Some(proc_cap) = task::get_cap(caller_pid, proc_slot) else {
+        return err_ret(f, SysError::InvalidCapability);
+    };
+    if (proc_cap.rights & rights::MANAGE) == 0 {
+        return err_ret(f, SysError::MissingRights);
+    }
+    let KernelObject::Process(target_pid) = proc_cap.object else {
+        return err_ret(f, SysError::WrongObjectType);
+    };
+    match task::kill_process(target_pid, exit_code) {
+        Ok(()) => ok_ret(f),
+        Err(e) => err_ret(f, e),
+    }
 }
 
 fn sys_ep_create(f: &mut SyscallFrame) {
@@ -584,6 +601,7 @@ pub fn dispatch(f: &mut SyscallFrame) {
         nr::IRQ_ALLOC => sys_irq_alloc(f),
         nr::IOPORT_READ => sys_ioport_read(f),
         nr::IOPORT_WRITE => sys_ioport_write(f),
+        nr::PROC_KILL => sys_proc_kill(f),
         _ => err_ret(f, SysError::InvalidSyscall),
     }
 }

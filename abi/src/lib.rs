@@ -235,6 +235,7 @@ pub mod syscall {
     pub const IRQ_ALLOC: u64 = 21;
     pub const IOPORT_READ: u64 = 22;
     pub const IOPORT_WRITE: u64 = 23;
+    pub const PROC_KILL: u64 = 24;
 }
 
 #[repr(i64)]
@@ -272,7 +273,6 @@ pub const fn unpack_cap_pair(packed: u64) -> (u32, u32) {
     (packed as u32, (packed >> 32) as u32)
 }
 
-/// Initial capability slots handed to `init` by the kernel in Phase 5.
 pub mod demo {
     pub const SHM_VIRT_ADDR: u64 = 0x0000_0000_4000_0000;
     pub const XFER_VIRT_ADDR: u64 = 0x0000_0000_4100_0000;
@@ -285,16 +285,11 @@ pub mod demo {
     pub const LABEL_SHUTDOWN: u64 = 0xFFFF;
 
     pub const INIT_SLOT_SELF: u32 = 0;
-    // System ELF modules: slots 1..=8 (pci-bus, virtio-blk, cowfs, display, input, compositor, portal, wasm-host)
-    // Built-in panel & pkgmgr: slots 9..=10 (pkgmgr, os-panel)
     pub const INIT_SLOT_MOD_BASE: u32 = 1;
     pub const INIT_SLOT_MOD_PKGMGR: u32 = 9;
     pub const INIT_SLOT_MOD_PANEL: u32 = 10;
-    // Signed local `.pkg` blobs: slots 11..=13 (music-mock, text-editor, rogue-app)
     pub const INIT_SLOT_PKG_BASE: u32 = 11;
-    // User's Ed25519 public key page (32 bytes at offset 0): slot 14
     pub const INIT_SLOT_PUBKEY: u32 = 14;
-    // Hardware capabilities: slots 15..=21
     pub const INIT_SLOT_PCI_ROOT: u32 = 15;
     pub const INIT_SLOT_ECAM_MMIO: u32 = 16;
     pub const INIT_SLOT_FB_MMIO: u32 = 17;
@@ -371,6 +366,8 @@ pub mod fs {
     pub const LABEL_VOL_SNAPSHOT: u64 = 0x6104;
     pub const LABEL_VOL_ROLLBACK: u64 = 0x6105;
     pub const LABEL_VOL_USAGE: u64 = 0x6106;
+    pub const LABEL_VOL_GET_SHM: u64 = 0x6107;
+    pub const LABEL_VOL_CLOSE: u64 = 0x6108;
 
     pub const SHM_PAGES: u64 = 16;
     pub const SHM_BYTES: u64 = SHM_PAGES * 4096;
@@ -382,13 +379,17 @@ pub mod fs {
     pub const BLK_SHM_VA: u64 = 0x0000_0000_4000_0000;
     pub const FS_SHM_VA: u64 = 0x0000_0000_4100_0000;
 
+    pub const MAX_OPEN_VOLS: usize = 16;
+    pub const CLIENT_SHM_BASE: u64 = 0x0000_0000_4200_0000;
+    pub const CLIENT_SHM_STRIDE: u64 = 0x0000_0000_0010_0000;
+
     pub const SLOT_SELF: u32 = 0;
     pub const SLOT_ADMIN_EP: u32 = 1;
     pub const SLOT_BLK_EP: u32 = 2;
     pub const SLOT_BLK_SHM: u32 = 3;
-    pub const SLOT_FS_SHM: u32 = 4;
     pub const SLOT_VOL_EP: u32 = 5;
     pub const SLOT_VOL_DERIVE_TMP: u32 = 6;
+    pub const SLOT_VOL_SHM_BASE: u32 = 16;
 
     pub const FS_OK: u64 = 0;
     pub const FS_ERR_NOT_FOUND: u64 = 1;
@@ -494,7 +495,22 @@ pub mod compositor {
     pub const SLOT_INPUT_EP: u32 = 4;
     pub const SLOT_BACKBUF: u32 = 5;
     pub const SLOT_SURFACE_BASE: u32 = 10;
+    pub const SLOT_CLIENT_EP_PARENT_BASE: u32 = 16;
     pub const SLOT_DERIVE_TMP: u32 = 24;
+    pub const SLOT_SURF_XFER_TMP: u32 = 25;
+
+    /// Encodes `(slot_index + 1)` in low 16 bits and monotonic `generation >= 1` in upper 48 bits.
+    #[inline]
+    pub const fn make_client_badge(slot_idx: usize, generation: u64) -> u64 {
+        ((slot_idx as u64) + 1) | (generation << 16)
+    }
+
+    #[inline]
+    pub const fn unpack_client_badge(badge: u64) -> (usize, u64) {
+        let slot = ((badge & 0xFFFF) as usize).saturating_sub(1);
+        let generation = badge >> 16;
+        (slot, generation)
+    }
 
     #[inline]
     pub const fn pack_rect_u16(a: u16, b: u16, c: u16, d: u16) -> u64 {
@@ -517,7 +533,6 @@ pub mod compositor {
     }
 }
 
-/// Phase 5 permission bits shared by `.pkg` manifests, `pkgmgr`, and `wasm-host`.
 pub mod perm {
     pub const STORAGE: u32 = 1 << 0;
     pub const PORTAL: u32 = 1 << 1;
@@ -527,12 +542,13 @@ pub mod perm {
     pub const LOG: u32 = 1 << 5;
 }
 
-/// File-picker portal IPC protocol (user-mediated single-file exchange between apps).
 pub mod portal {
-    pub const LABEL_EXPORT: u64 = 0x7401;      // w0=name_len, w1=data_len (bytes in SHM)
-    pub const LABEL_APPROVE: u64 = 0x7402;     // admin/panel approves pending transfer
-    pub const LABEL_IMPORT: u64 = 0x7403;      // w0=max_len -> returns w0=name_len, w1=data_len
-    pub const LABEL_STATUS: u64 = 0x7404;      // returns w0=has_pending, w1=approved
+    pub const LABEL_EXPORT: u64 = 0x7401;
+    pub const LABEL_APPROVE: u64 = 0x7402;
+    pub const LABEL_IMPORT: u64 = 0x7403;
+    pub const LABEL_STATUS: u64 = 0x7404;
+    pub const LABEL_REGISTER_CLIENT: u64 = 0x7405;
+    pub const LABEL_GET_SHM: u64 = 0x7406;
 
     pub const SHM_VA: u64 = 0x0000_0000_4300_0000;
     pub const SHM_PAGES: u64 = 16;
@@ -541,20 +557,25 @@ pub mod portal {
     pub const DATA_OFF: usize = 64;
     pub const MAX_DATA_LEN: usize = (SHM_PAGES as usize * 4096) - DATA_OFF;
 
+    pub const MAX_CLIENTS: usize = 16;
+    pub const CLIENT_SHM_BASE: u64 = 0x0000_0000_4400_0000;
+    pub const CLIENT_SHM_STRIDE: u64 = 0x0000_0000_0010_0000;
+
     pub const SLOT_SELF: u32 = 0;
     pub const SLOT_EP: u32 = 1;
-    pub const SLOT_SHM: u32 = 2;
+    pub const SLOT_CLIENT_EP: u32 = 2;
+    pub const SLOT_DERIVE_TMP: u32 = 6;
+    pub const SLOT_CLIENT_SHM_BASE: u32 = 16;
 }
 
-/// Package manager immutable system service protocol (`pkgmgr`).
 pub mod pkgmgr {
-    pub const LABEL_VERIFY_PKG: u64 = 0x7501;   // w0=pkg_idx -> returns status, w0=declared_mask, w1=quota_kib
-    pub const LABEL_INSTALL_PKG: u64 = 0x7502;  // w0=pkg_idx, w1=granted_mask -> installs into cowfs vol
-    pub const LABEL_UNINSTALL_PKG: u64 = 0x7503;// w0=pkg_idx -> zero-residue delete + stats diff
-    pub const LABEL_LIST_COUNT: u64 = 0x7504;   // returns w0=installed_mask, w1=alloc_blks, w2=hash_entries
-    pub const LABEL_UPDATE_PERMS: u64 = 0x7505; // w0=pkg_idx, w1=new_granted_mask
-    pub const LABEL_GET_LAUNCH_INFO: u64 = 0x7506; // w0=pkg_idx -> w0=granted_mask, w1=vol_id, transfers vol_ep
-    pub const LABEL_GET_PKG_BLOB: u64 = 0x7507; // w0=pkg_idx -> transfers read-only pkg Memory cap
+    pub const LABEL_VERIFY_PKG: u64 = 0x7501;
+    pub const LABEL_INSTALL_PKG: u64 = 0x7502;
+    pub const LABEL_UNINSTALL_PKG: u64 = 0x7503;
+    pub const LABEL_LIST_COUNT: u64 = 0x7504;
+    pub const LABEL_UPDATE_PERMS: u64 = 0x7505;
+    pub const LABEL_GET_LAUNCH_INFO: u64 = 0x7506;
+    pub const LABEL_GET_PKG_BLOB: u64 = 0x7507;
 
     pub const PKG_COUNT: usize = 3;
     pub const PKG_IDX_MUSIC: usize = 0;
@@ -564,17 +585,17 @@ pub mod pkgmgr {
     pub const SLOT_SELF: u32 = 0;
     pub const SLOT_EP: u32 = 1;
     pub const SLOT_FS_ADMIN_EP: u32 = 2;
-    pub const SLOT_FS_SHM: u32 = 3;
     pub const SLOT_PUBKEY_MEM: u32 = 4;
-    pub const SLOT_PKG_BASE: u32 = 10; // slots 10..12
+    pub const SLOT_PKG_BASE: u32 = 10;
     pub const SLOT_SYS_VOL: u32 = 15;
     pub const SLOT_APP_VOL_TMP: u32 = 16;
     pub const SLOT_XFER_TMP: u32 = 17;
-    pub const SLOT_PANEL_SHM: u32 = 18;
+    pub const SLOT_SYS_VOL_SHM: u32 = 20;
+    pub const SLOT_APP_VOL_SHM: u32 = 21;
 
     pub const PUBKEY_VA: u64 = 0x0000_0000_4400_0000;
     pub const PKG_MAP_VA: u64 = 0x0000_0000_4500_0000;
-    pub const PANEL_SHM_VA: u64 = 0x0000_0000_4600_0000;
+    pub const APP_SHM_VA: u64 = 0x0000_0000_4110_0000;
 
     pub const OK: u64 = 0;
     pub const ERR_INVALID_SIG: u64 = 1;
@@ -583,21 +604,20 @@ pub mod pkgmgr {
     pub const ERR_FS: u64 = 4;
 }
 
-/// Per-app `wasm-host` service slot convention.
 pub mod wasm_host {
     pub const SLOT_SELF: u32 = 0;
     pub const SLOT_COMP_EP: u32 = 1;
     pub const SLOT_PKG_MEM: u32 = 2;
-    pub const SLOT_VOL_EP: u32 = 3;       // Optional: ONLY granted if STORAGE approved!
-    pub const SLOT_FS_SHM: u32 = 4;       // Optional: ONLY granted if STORAGE approved!
-    pub const SLOT_PORTAL_EP: u32 = 5;    // Optional: ONLY granted if PORTAL approved!
-    pub const SLOT_PORTAL_SHM: u32 = 6;   // Optional: ONLY granted if PORTAL approved!
+    pub const SLOT_VOL_EP: u32 = 3;
+    pub const SLOT_FS_SHM: u32 = 4;
+    pub const SLOT_PORTAL_EP: u32 = 5;
+    pub const SLOT_PORTAL_SHM: u32 = 6;
     pub const SLOT_SURF: u32 = 7;
     pub const SLOT_HEAP: u32 = 8;
 
     pub const PKG_VA: u64 = 0x0000_0000_4800_0000;
     pub const HEAP_VA: u64 = 0x0000_0000_7000_0000;
-    pub const HEAP_PAGES: u64 = 2560; // 10 MiB isolated per-app host heap (`wasmi` + `text-engine`).
+    pub const HEAP_PAGES: u64 = 2560;
 }
 
 #[cfg(test)]
@@ -627,5 +647,7 @@ mod tests {
             compositor::unpack_u32_pair(compositor::pack_u32_pair(1280, 800)),
             (1280, 800)
         );
+        let b = compositor::make_client_badge(3, 42);
+        assert_eq!(compositor::unpack_client_badge(b), (3, 42));
     }
 }

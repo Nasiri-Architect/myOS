@@ -1,5 +1,6 @@
 // kernel/src/task.rs
-//! Processes, threads (with per-thread FXSAVE/FXRSTOR SSE2 state), and priority scheduler.
+//! Processes, threads (with per-thread FXSAVE/FXRSTOR SSE2 state), priority scheduler,
+//! and capability-controlled remote process termination (`kill_process`).
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -834,7 +835,6 @@ fn reschedule(new_state_for_current: Option<ThreadState>, preferred: Option<Tid>
             let n = PREEMPT_LOG_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
             kprintln!("[sched] timer preempt #{n}: tid={cur} -> tid={next}");
         }
-        // SAFETY: Both `FxState` boxes stay pinned inside `SCHED.threads` across the switch.
         unsafe {
             (*cur_fx_ptr).save();
             (*next_fx_ptr).restore();
@@ -887,6 +887,64 @@ pub fn on_timer_tick(_ticks: u64) {
     if should_preempt {
         reschedule(Some(ThreadState::Ready), None, true);
     }
+}
+
+/// Immediately terminates every thread of `target_pid`, wakes any IPC callers awaiting
+/// a reply from it with `PeerExited`, and synchronously reaps its resources if remote.
+pub fn kill_process(target_pid: Pid, code: i64) -> Result<(), SysError> {
+    if target_pid == 0 {
+        return Err(SysError::InvalidArg);
+    }
+    let (cur_pid, _) = current_ids();
+    if target_pid == cur_pid {
+        kprintln!("[task] process killed (self): pid={target_pid} code={code}");
+        exit_current_thread(code);
+    }
+
+    let killed_threads = {
+        let mut guard = SCHED.lock();
+        let Some(sched) = guard.as_mut() else {
+            return Err(SysError::InvalidState);
+        };
+        if !sched.processes.contains_key(&target_pid) {
+            return Err(SysError::NotFound);
+        }
+
+        let target_tids: Vec<Tid> = sched
+            .threads
+            .iter()
+            .filter_map(|(&tid, t)| {
+                (t.pid == target_pid && !t.is_idle && t.state != ThreadState::Dead).then_some(tid)
+            })
+            .collect();
+
+        let mut orphan_callers = Vec::new();
+        for &tid in &target_tids {
+            if let Some(t) = sched.threads.get_mut(&tid) {
+                t.state = ThreadState::Dead;
+                if let Some(caller) = t.reply_to.take() {
+                    orphan_callers.push(caller);
+                }
+                if !sched.reap_list.contains(&tid) {
+                    sched.reap_list.push(tid);
+                }
+            }
+        }
+        for caller_tid in orphan_callers {
+            if let Some(caller) = sched.threads.get_mut(&caller_tid) {
+                if caller.state == ThreadState::BlockedReply {
+                    caller.ipc_result = Err(SysError::PeerExited);
+                    sched.enqueue_ready(caller_tid);
+                }
+            }
+        }
+        // Reap synchronously so kernel stacks, page tables, and CSpace caps are freed now.
+        sched.reap_dead();
+        target_tids.len()
+    };
+
+    kprintln!("[task] process killed: pid={target_pid} threads={killed_threads} code={code}");
+    Ok(())
 }
 
 pub fn exit_current_thread(code: i64) -> ! {
