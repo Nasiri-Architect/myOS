@@ -29,6 +29,17 @@ pub const COWFS_PART_TYPE_GUID: [u8; 16] = [
     0x53, 0x4F, 0x59, 0x4D, 0x4F, 0x43, 0x46, 0x57, 0x53, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x31,
 ];
 
+pub const PKGSTORE_PART_TYPE_GUID: [u8; 16] = [
+    0x53, 0x4F, 0x59, 0x4D, 0x50, 0x4B, 0x47, 0x53, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x31,
+];
+
+pub const PKGSTORE_MAGIC: [u8; 8] = *b"MYOSPKGS";
+pub const PKGSTORE_VERSION: u32 = 1;
+pub const PKGSTORE_NAME_LEN: usize = 32;
+pub const PKGSTORE_HEADER_SIZE: usize = 16;
+pub const PKGSTORE_ENTRY_SIZE: usize = 48;
+pub const PKGSTORE_MAX_ENTRIES: usize = 128;
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct InitramfsHeader {
@@ -236,6 +247,20 @@ pub mod syscall {
     pub const IOPORT_READ: u64 = 22;
     pub const IOPORT_WRITE: u64 = 23;
     pub const PROC_KILL: u64 = 24;
+    pub const NOTIFY_CREATE: u64 = 25;
+    pub const NOTIFY_SIGNAL: u64 = 26;
+    pub const NOTIFY_WAIT: u64 = 27;
+    pub const TIMER_ARM: u64 = 28;
+    pub const SYS_IDLE_STATS: u64 = 29;
+}
+
+pub mod notif {
+    pub const EVENT: u64 = 1 << 0;
+    pub const TIMER: u64 = 1 << 1;
+    pub const DIRTY: u64 = 1 << 2;
+    pub const OS_CTL: u64 = 1 << 3;
+    pub const PORTAL: u64 = 1 << 4;
+    pub const PKGMGR: u64 = 1 << 5;
 }
 
 #[repr(i64)]
@@ -288,7 +313,6 @@ pub mod demo {
     pub const INIT_SLOT_MOD_BASE: u32 = 1;
     pub const INIT_SLOT_MOD_PKGMGR: u32 = 9;
     pub const INIT_SLOT_MOD_PANEL: u32 = 10;
-    pub const INIT_SLOT_PKG_BASE: u32 = 11;
     pub const INIT_SLOT_PUBKEY: u32 = 14;
     pub const INIT_SLOT_PCI_ROOT: u32 = 15;
     pub const INIT_SLOT_ECAM_MMIO: u32 = 16;
@@ -297,6 +321,7 @@ pub mod demo {
     pub const INIT_SLOT_PS2_IOPORT: u32 = 19;
     pub const INIT_SLOT_PS2_IRQ_KBD: u32 = 20;
     pub const INIT_SLOT_PS2_IRQ_MOUSE: u32 = 21;
+    pub const INIT_SLOT_MOD_TEST_PEER: u32 = 22;
 
     pub const SVC_SLOT_SELF: u32 = 0;
     pub const SVC_SLOT_EP: u32 = 1;
@@ -358,7 +383,15 @@ pub mod fs {
     pub const LABEL_OPEN_VOL: u64 = 0x6002;
     pub const LABEL_DELETE_VOL: u64 = 0x6003;
     pub const LABEL_SCAN_STATS: u64 = 0x6004;
+    pub const LABEL_FORMAT_EXPLICIT: u64 = 0x6005;
+    pub const LABEL_MOUNT_STATUS: u64 = 0x6006;
     pub const LABEL_SHUTDOWN: u64 = 0x6FFF;
+
+    pub const FORMAT_CONFIRM_MAGIC: u64 = 0x4652_4D54_434F_5731; // "FRMTCOW1"
+
+    pub const MOUNT_RW: u64 = 0;
+    pub const MOUNT_RO_CORRUPT: u64 = 1;
+    pub const MOUNT_RO_IO: u64 = 2;
 
     pub const LABEL_VOL_WRITE: u64 = 0x6101;
     pub const LABEL_VOL_READ: u64 = 0x6102;
@@ -368,6 +401,19 @@ pub mod fs {
     pub const LABEL_VOL_USAGE: u64 = 0x6106;
     pub const LABEL_VOL_GET_SHM: u64 = 0x6107;
     pub const LABEL_VOL_CLOSE: u64 = 0x6108;
+    pub const LABEL_VOL_WRITE_AT: u64 = 0x6109;
+    pub const LABEL_VOL_READ_AT: u64 = 0x610A;
+    pub const LABEL_VOL_FILE_SIZE: u64 = 0x610B;
+
+    pub const WRITE_FLAG_TRUNCATE: u64 = 1 << 0;
+
+    /// Read-only badge exclusively for reading GPT Partition 3 (`MyOS Packages`).
+    pub const BADGE_PKGSTORE: u64 = 0xFFFF_0000_0000_0001;
+    pub const LABEL_PKGSTORE_GET_SHM: u64 = 0x6201;
+    pub const LABEL_PKGSTORE_LIST: u64 = 0x6202;
+    pub const LABEL_PKGSTORE_READ: u64 = 0x6203;
+    pub const PKGSTORE_SHM_VA: u64 = 0x0000_0000_4400_0000;
+    pub const PKGSTORE_LIST_ENTRY_SIZE: usize = 48;
 
     pub const SHM_PAGES: u64 = 16;
     pub const SHM_BYTES: u64 = SHM_PAGES * 4096;
@@ -390,6 +436,7 @@ pub mod fs {
     pub const SLOT_VOL_EP: u32 = 5;
     pub const SLOT_VOL_DERIVE_TMP: u32 = 6;
     pub const SLOT_VOL_SHM_BASE: u32 = 16;
+    pub const SLOT_PKGSTORE_SHM: u32 = 32;
 
     pub const FS_OK: u64 = 0;
     pub const FS_ERR_NOT_FOUND: u64 = 1;
@@ -400,6 +447,7 @@ pub mod fs {
     pub const FS_ERR_CORRUPT: u64 = 6;
     pub const FS_ERR_IO: u64 = 7;
     pub const FS_ERR_FULL: u64 = 8;
+    pub const FS_ERR_READ_ONLY: u64 = 9;
 }
 
 pub mod display {
@@ -473,10 +521,16 @@ pub mod compositor {
     pub const LABEL_SET_GRID: u64 = 0x7202;
     pub const LABEL_TICK: u64 = 0x7203;
     pub const LABEL_REMOVE_CLIENT: u64 = 0x7204;
+    pub const LABEL_SET_NOTIFY: u64 = 0x7205;
 
     pub const LABEL_CLIENT_POLL: u64 = 0x7301;
     pub const LABEL_CLIENT_COMMIT: u64 = 0x7302;
     pub const LABEL_CLIENT_SET_FULLSCREEN: u64 = 0x7303;
+    pub const LABEL_CLIENT_SET_NOTIFY: u64 = 0x7304;
+
+    pub const ERR_OK: u64 = 0;
+    pub const ERR_FORBIDDEN: u64 = 1;
+    pub const ERR_INVALID: u64 = 2;
 
     pub const EV_NONE: u64 = 0;
     pub const EV_RESIZE: u64 = 1;
@@ -484,9 +538,10 @@ pub mod compositor {
     pub const EV_MOUSE_BTN: u64 = 3;
     pub const EV_FOCUS: u64 = 4;
 
-    pub const MAX_CLIENTS: usize = 6;
+    pub const MAX_CLIENTS: usize = 32;
     pub const CLIENT_SURFACE_VA: u64 = 0x0000_0000_6000_0000;
     pub const CLIENT_SURFACE_MAX_PAGES: u64 = 2048;
+    pub const BACKBUF_MAX_PAGES: u64 = 16_384; // Up to 64 MiB (covers 4K 3840x2160x4).
 
     pub const SLOT_SELF: u32 = 0;
     pub const SLOT_EP: u32 = 1;
@@ -494,12 +549,14 @@ pub mod compositor {
     pub const SLOT_DISPLAY_EP: u32 = 3;
     pub const SLOT_INPUT_EP: u32 = 4;
     pub const SLOT_BACKBUF: u32 = 5;
-    pub const SLOT_SURFACE_BASE: u32 = 10;
-    pub const SLOT_CLIENT_EP_PARENT_BASE: u32 = 16;
-    pub const SLOT_DERIVE_TMP: u32 = 24;
-    pub const SLOT_SURF_XFER_TMP: u32 = 25;
+    pub const SLOT_INIT_NOTIFY: u32 = 6;
+    pub const SLOT_DERIVE_TMP: u32 = 7;
+    pub const SLOT_SURF_XFER_TMP: u32 = 8;
+    pub const SLOT_RECV_TMP: u32 = 9;
+    pub const SLOT_SURFACE_BASE: u32 = 16; // 16..48
+    pub const SLOT_CLIENT_EP_PARENT_BASE: u32 = 48; // 48..80
+    pub const SLOT_CLIENT_NOTIFY_BASE: u32 = 80; // 80..112
 
-    /// Encodes `(slot_index + 1)` in low 16 bits and monotonic `generation >= 1` in upper 48 bits.
     #[inline]
     pub const fn make_client_badge(slot_idx: usize, generation: u64) -> u64 {
         ((slot_idx as u64) + 1) | (generation << 16)
@@ -543,12 +600,23 @@ pub mod perm {
 }
 
 pub mod portal {
+    pub const BADGE_APPROVER: u64 = 0xFFFF_0000_0000_0000;
+
     pub const LABEL_EXPORT: u64 = 0x7401;
     pub const LABEL_APPROVE: u64 = 0x7402;
     pub const LABEL_IMPORT: u64 = 0x7403;
     pub const LABEL_STATUS: u64 = 0x7404;
     pub const LABEL_REGISTER_CLIENT: u64 = 0x7405;
     pub const LABEL_GET_SHM: u64 = 0x7406;
+    pub const LABEL_UNREGISTER_CLIENT: u64 = 0x7407;
+    pub const LABEL_DENY: u64 = 0x7408;
+    pub const LABEL_LIST_CLIENTS: u64 = 0x7409;
+    pub const LABEL_GET_APPROVER_SHM: u64 = 0x740A;
+    pub const LABEL_SET_APPROVER_NOTIFY: u64 = 0x740B;
+
+    pub const ERR_OK: u64 = 0;
+    pub const ERR_INVALID: u64 = 1;
+    pub const ERR_FORBIDDEN: u64 = 2;
 
     pub const SHM_VA: u64 = 0x0000_0000_4300_0000;
     pub const SHM_PAGES: u64 = 16;
@@ -556,6 +624,16 @@ pub mod portal {
     pub const MAX_NAME_LEN: usize = 32;
     pub const DATA_OFF: usize = 64;
     pub const MAX_DATA_LEN: usize = (SHM_PAGES as usize * 4096) - DATA_OFF;
+
+    pub const APPROVER_SHM_VA: u64 = 0x0000_0000_4310_0000;
+    pub const APPROVER_SHM_PAGES: u64 = 1;
+    pub const APPROVER_SRC_NAME_OFF: usize = 0;
+    pub const APPROVER_SRC_NAME_LEN_OFF: usize = 32;
+    pub const APPROVER_DST_NAME_OFF: usize = 64;
+    pub const APPROVER_DST_NAME_LEN_OFF: usize = 96;
+    pub const APPROVER_CLIENTS_OFF: usize = 128;
+    pub const CLIENT_ENTRY_SIZE: usize = 48;
+    pub const MAX_CLIENT_LABEL_LEN: usize = 32;
 
     pub const MAX_CLIENTS: usize = 16;
     pub const CLIENT_SHM_BASE: u64 = 0x0000_0000_4400_0000;
@@ -565,7 +643,76 @@ pub mod portal {
     pub const SLOT_EP: u32 = 1;
     pub const SLOT_CLIENT_EP: u32 = 2;
     pub const SLOT_DERIVE_TMP: u32 = 6;
+    pub const SLOT_APPROVER_NOTIFY: u32 = 7;
+    pub const SLOT_APPROVER_SHM: u32 = 15;
     pub const SLOT_CLIENT_SHM_BASE: u32 = 16;
+    pub const SLOT_CLIENT_EP_PARENT_BASE: u32 = 32;
+
+    #[inline]
+    pub const fn make_client_badge(slot_idx: usize, generation: u64) -> u64 {
+        ((slot_idx as u64) + 1) | (generation << 16)
+    }
+
+    #[inline]
+    pub const fn unpack_client_badge(badge: u64) -> (usize, u64) {
+        let slot = ((badge & 0xFFFF) as usize).saturating_sub(1);
+        let generation = badge >> 16;
+        (slot, generation)
+    }
+
+    pub fn pack_app_id(id: &str) -> (u64, u64, u64) {
+        let mut buf = [0u8; 24];
+        let n = id.len().min(24);
+        buf[..n].copy_from_slice(&id.as_bytes()[..n]);
+        let w0 = u64::from_le_bytes([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
+        let w1 = u64::from_le_bytes([buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]]);
+        let w2 = u64::from_le_bytes([buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23]]);
+        (w0, w1, w2)
+    }
+
+    pub fn unpack_app_id(w0: u64, w1: u64, w2: u64, out: &mut [u8; MAX_CLIENT_LABEL_LEN]) -> usize {
+        let mut raw = [0u8; 24];
+        raw[0..8].copy_from_slice(&w0.to_le_bytes());
+        raw[8..16].copy_from_slice(&w1.to_le_bytes());
+        raw[16..24].copy_from_slice(&w2.to_le_bytes());
+        let len = raw.iter().position(|&b| b == 0).unwrap_or(24);
+        out.fill(0);
+        out[..len].copy_from_slice(&raw[..len]);
+        len
+    }
+}
+
+/// Private command mailbox shared solely between `os-panel` and `init` (P1-9).
+pub mod os_ctl {
+    pub const SHM_PAGES: u64 = 1;
+    pub const INIT_SHM_VA: u64 = 0x0000_0000_4610_0000;
+    pub const PANEL_SHM_VA: u64 = 0x0000_0000_4610_0000;
+
+    pub const STATE_IDLE: u32 = 0;
+    pub const STATE_PENDING: u32 = 1;
+    pub const STATE_DONE: u32 = 2;
+
+    pub const CMD_APP_LAUNCH: u32 = 1;
+    pub const CMD_APP_UNINSTALL: u32 = 2;
+    pub const CMD_APP_APPLY_PERMS: u32 = 3;
+    pub const CMD_SET_GRID: u32 = 4;
+    pub const CMD_SET_KBD_LAYOUT: u32 = 5;
+    pub const CMD_APP_STATUS: u32 = 6;
+
+    pub const OK: u64 = 0;
+    pub const ERR_FAILED: u64 = 1;
+    pub const ERR_FULL: u64 = 2;
+
+    #[repr(C)]
+    pub struct Mailbox {
+        pub state: u32,
+        pub cmd: u32,
+        pub arg0: u64,
+        pub arg1: u64,
+        pub status: u64,
+        pub res0: u64,
+        pub res1: u64,
+    }
 }
 
 pub mod pkgmgr {
@@ -576,25 +723,52 @@ pub mod pkgmgr {
     pub const LABEL_UPDATE_PERMS: u64 = 0x7505;
     pub const LABEL_GET_LAUNCH_INFO: u64 = 0x7506;
     pub const LABEL_GET_PKG_BLOB: u64 = 0x7507;
+    pub const LABEL_GET_PUBKEY: u64 = 0x7508;
+    pub const LABEL_GET_META_SHM: u64 = 0x7509;
+    pub const LABEL_LIST_AVAILABLE: u64 = 0x750A;
+    pub const LABEL_LIST_APPS: u64 = 0x750B;
+    pub const LABEL_FIND_APP: u64 = 0x750C;
+    pub const LABEL_GET_MANIFEST: u64 = 0x750D;
+    pub const LABEL_SET_PANEL_NOTIFY: u64 = 0x750E;
 
-    pub const PKG_COUNT: usize = 3;
-    pub const PKG_IDX_MUSIC: usize = 0;
-    pub const PKG_IDX_EDITOR: usize = 1;
-    pub const PKG_IDX_ROGUE: usize = 2;
+    pub const MAX_APPS: usize = 64;
+    pub const MAX_APP_ID_LEN: usize = 32;
+    pub const MAX_VERSION_LEN: usize = 16;
+    pub const MAX_NAME_LEN: usize = 32;
+
+    pub const MANIFEST_HDR_SIZE: usize = 72;
+    pub const MANIFEST_PERM_ENTRY_SIZE: usize = 80;
+    pub const MANIFEST_MAX_PERMS: usize = 8;
+    pub const MANIFEST_REASON_MAX: usize = 72;
+
+    pub const META_SHM_PAGES: u64 = 2; // 8 KiB
+    pub const META_SHM_BYTES: usize = (META_SHM_PAGES as usize) * 4096;
+    pub const META_SHM_VA: u64 = 0x0000_0000_4800_0000;
+    pub const AVAIL_ENTRY_SIZE: usize = 48; // name[32], size(u64), _pad(u64)
+    pub const APP_ENTRY_SIZE: usize = 96;
 
     pub const SLOT_SELF: u32 = 0;
     pub const SLOT_EP: u32 = 1;
     pub const SLOT_FS_ADMIN_EP: u32 = 2;
+    pub const SLOT_FS_PKGSTORE_EP: u32 = 3;
     pub const SLOT_PUBKEY_MEM: u32 = 4;
-    pub const SLOT_PKG_BASE: u32 = 10;
+    pub const SLOT_PKGSTORE_SHM: u32 = 5;
+    pub const SLOT_META_SHM: u32 = 6;
+    pub const SLOT_PANEL_NOTIFY: u32 = 8;
     pub const SLOT_SYS_VOL: u32 = 15;
     pub const SLOT_APP_VOL_TMP: u32 = 16;
     pub const SLOT_XFER_TMP: u32 = 17;
+    pub const SLOT_XFER_IMG: u32 = 18;
     pub const SLOT_SYS_VOL_SHM: u32 = 20;
     pub const SLOT_APP_VOL_SHM: u32 = 21;
+    pub const SLOT_PUBKEY_XFER_TMP: u32 = 22;
+    pub const SLOT_EXT_PKG_TMP: u32 = 23;
+    pub const SLOT_META_XFER_TMP: u32 = 24;
+    pub const SLOT_HEAP: u32 = 30;
 
-    pub const PUBKEY_VA: u64 = 0x0000_0000_4400_0000;
-    pub const PKG_MAP_VA: u64 = 0x0000_0000_4500_0000;
+    pub const PUBKEY_VA: u64 = 0x0000_0000_4300_0000;
+    pub const IMG_BUILD_VA: u64 = 0x0000_0000_4600_0000;
+    pub const EXT_PKG_VA: u64 = 0x0000_0000_4700_0000;
     pub const APP_SHM_VA: u64 = 0x0000_0000_4110_0000;
 
     pub const OK: u64 = 0;
@@ -602,6 +776,9 @@ pub mod pkgmgr {
     pub const ERR_INVALID_PKG: u64 = 2;
     pub const ERR_NOT_INSTALLED: u64 = 3;
     pub const ERR_FS: u64 = 4;
+    pub const ERR_TOO_LARGE: u64 = 5;
+    pub const ERR_REGISTRY_FULL: u64 = 6;
+    pub const ERR_NOT_FOUND: u64 = 7;
 }
 
 pub mod wasm_host {
@@ -614,10 +791,16 @@ pub mod wasm_host {
     pub const SLOT_PORTAL_SHM: u32 = 6;
     pub const SLOT_SURF: u32 = 7;
     pub const SLOT_HEAP: u32 = 8;
+    pub const SLOT_PUBKEY_MEM: u32 = 9;
+    pub const SLOT_NOTIFY: u32 = 10;
+    pub const SLOT_NOTIFY_SEND: u32 = 11;
+    pub const SLOT_SURF_ALT: u32 = 12;
 
     pub const PKG_VA: u64 = 0x0000_0000_4800_0000;
+    pub const PUBKEY_VA: u64 = 0x0000_0000_4880_0000;
     pub const HEAP_VA: u64 = 0x0000_0000_7000_0000;
     pub const HEAP_PAGES: u64 = 2560;
+    pub const MAX_PKG_BYTES: usize = 1024 * 1024;
 }
 
 #[cfg(test)]
@@ -634,6 +817,31 @@ mod tests {
         assert_eq!(size_of::<BootInfo>(), 152);
         assert_eq!(align_of::<BootInfo>(), 8);
         assert_eq!(size_of::<display::DirtyRect>(), 16);
+        assert_ne!(COWFS_PART_TYPE_GUID, PKGSTORE_PART_TYPE_GUID);
+        assert_ne!(fs::BADGE_PKGSTORE, 0);
+        assert_ne!(fs::BADGE_PKGSTORE, portal::BADGE_APPROVER);
+        assert!(compositor::MAX_CLIENTS >= 32);
+        assert!(
+            compositor::SLOT_SURFACE_BASE + compositor::MAX_CLIENTS as u32
+                <= compositor::SLOT_CLIENT_EP_PARENT_BASE
+        );
+        assert!(
+            compositor::SLOT_CLIENT_EP_PARENT_BASE + compositor::MAX_CLIENTS as u32
+                <= compositor::SLOT_CLIENT_NOTIFY_BASE
+        );
+        assert!(
+            compositor::SLOT_CLIENT_NOTIFY_BASE + compositor::MAX_CLIENTS as u32
+                <= MAX_CAP_SLOTS as u32
+        );
+        assert!(pkgmgr::MAX_APPS >= 64);
+        assert!(pkgmgr::MAX_APPS * pkgmgr::APP_ENTRY_SIZE <= pkgmgr::META_SHM_BYTES);
+        assert!(PKGSTORE_MAX_ENTRIES * pkgmgr::AVAIL_ENTRY_SIZE <= pkgmgr::META_SHM_BYTES);
+        assert!(
+            pkgmgr::MANIFEST_HDR_SIZE
+                + pkgmgr::MANIFEST_MAX_PERMS * pkgmgr::MANIFEST_PERM_ENTRY_SIZE
+                <= pkgmgr::META_SHM_BYTES
+        );
+        assert!(size_of::<os_ctl::Mailbox>() <= PAGE_SIZE as usize);
     }
 
     #[test]
@@ -647,7 +855,15 @@ mod tests {
             compositor::unpack_u32_pair(compositor::pack_u32_pair(1280, 800)),
             (1280, 800)
         );
-        let b = compositor::make_client_badge(3, 42);
-        assert_eq!(compositor::unpack_client_badge(b), (3, 42));
+        let b = compositor::make_client_badge(31, 42);
+        assert_eq!(compositor::unpack_client_badge(b), (31, 42));
+        let pb = portal::make_client_badge(11, 77);
+        assert_eq!(portal::unpack_client_badge(pb), (11, 77));
+        let (w0, w1, w2) = portal::pack_app_id("org.myos.editor");
+        let mut out = [0u8; portal::MAX_CLIENT_LABEL_LEN];
+        let len = portal::unpack_app_id(w0, w1, w2, &mut out);
+        assert_eq!(&out[..len], b"org.myos.editor");
+        assert_ne!(portal::BADGE_APPROVER, 0);
+        assert_eq!(portal::BADGE_APPROVER & 0xFFFF, 0);
     }
 }

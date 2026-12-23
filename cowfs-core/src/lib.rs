@@ -1,10 +1,12 @@
 // cowfs-core/src/lib.rs
 #![no_std]
 
-//! `cowfs` v1: deterministic, copy-on-write, content-addressed, per-app volume filesystem.
+//! `cowfs` v2: deterministic, copy-on-write, content-addressed, per-app volume filesystem.
 //!
-//! Zero heap allocation, zero unbounded caches, zero journal. All bulk metadata resets
-//! operate strictly in place so user-space services stay well within a 32 KiB stack.
+//! Zero heap allocation, zero unbounded caches, zero journal. Supports up to 256 isolated
+//! volumes (enough for >= 64 apps with separate `data_vol` and `code_vol` volumes plus
+//! system volumes) and offset/chunked file read/write up to `MAX_BLOCKS_PER_FILE * BLOCK_SIZE`
+//! (2 MiB) while keeping bulk metadata strictly in `.bss`/heap.
 
 pub mod blake2b;
 
@@ -13,11 +15,13 @@ use blake2b::blake2b_256;
 pub const BLOCK_SIZE: usize = 4096;
 pub const SUPERBLOCK_MAGIC: [u8; 8] = *b"MYOSCFS1";
 pub const VOL_ROOT_MAGIC: [u8; 8] = *b"CVOLROOT";
-pub const COWFS_VERSION: u32 = 1;
+pub const COWFS_VERSION: u32 = 2;
 
 pub const MAX_BLOCKS: usize = 32_768;
 pub const BITMAP_BYTES: usize = MAX_BLOCKS / 8;
-pub const MAX_VOLUMES: usize = 64;
+pub const VOL_TABLE_BLOCKS: usize = 4;
+pub const VOLS_PER_BLOCK: usize = BLOCK_SIZE / 64;
+pub const MAX_VOLUMES: usize = VOL_TABLE_BLOCKS * VOLS_PER_BLOCK;
 pub const HASH_INDEX_BLOCKS: usize = 8;
 pub const HASH_ENTRIES_PER_BLOCK: usize = BLOCK_SIZE / HASH_ENTRY_SIZE;
 pub const HASH_ENTRY_SIZE: usize = 48;
@@ -68,7 +72,7 @@ struct Superblock {
     generation: u64,
     total_blocks: u64,
     alloc_bitmap_block: u64,
-    vol_table_block: u64,
+    vol_table_blocks: [u64; VOL_TABLE_BLOCKS],
     hash_index_blocks: [u64; HASH_INDEX_BLOCKS],
     next_vol_id: u64,
     next_token: u64,
@@ -80,7 +84,7 @@ impl Superblock {
             generation: 0,
             total_blocks: 0,
             alloc_bitmap_block: 0,
-            vol_table_block: 0,
+            vol_table_blocks: [0; VOL_TABLE_BLOCKS],
             hash_index_blocks: [0; HASH_INDEX_BLOCKS],
             next_vol_id: 1,
             next_token: 0x1000,
@@ -151,11 +155,14 @@ fn encode_superblock_into(sb: &Superblock, buf: &mut [u8; BLOCK_SIZE]) {
     write_u64(buf, 16, sb.generation);
     write_u64(buf, 24, sb.total_blocks);
     write_u64(buf, 32, sb.alloc_bitmap_block);
-    write_u64(buf, 40, sb.vol_table_block);
+    write_u64(buf, 40, sb.vol_table_blocks[0]);
     write_u64(buf, 48, sb.next_vol_id);
     write_u64(buf, 56, sb.next_token);
     for (i, &blk) in sb.hash_index_blocks.iter().enumerate() {
         write_u64(buf, 64 + i * 8, blk);
+    }
+    for (i, &blk) in sb.vol_table_blocks.iter().enumerate() {
+        write_u64(buf, 128 + i * 8, blk);
     }
     let csum = blake2b_256(&buf[..BLOCK_SIZE - 32]);
     buf[BLOCK_SIZE - 32..].copy_from_slice(&csum);
@@ -173,22 +180,53 @@ fn decode_superblock(buf: &[u8; BLOCK_SIZE]) -> Option<Superblock> {
         return None;
     }
     let total_blocks = read_u64(buf, 24);
-    if total_blocks < 16 || total_blocks as usize > MAX_BLOCKS {
+    if total_blocks < 32 || total_blocks as usize > MAX_BLOCKS {
         return None;
+    }
+    let alloc_bitmap_block = read_u64(buf, 32);
+    if alloc_bitmap_block < 2 || alloc_bitmap_block >= total_blocks {
+        return None;
+    }
+    let mut vol_table_blocks = [0u64; VOL_TABLE_BLOCKS];
+    for (i, slot) in vol_table_blocks.iter_mut().enumerate() {
+        let blk = read_u64(buf, 128 + i * 8);
+        if blk < 2 || blk >= total_blocks {
+            return None;
+        }
+        *slot = blk;
     }
     let mut hash_index_blocks = [0u64; HASH_INDEX_BLOCKS];
     for (i, slot) in hash_index_blocks.iter_mut().enumerate() {
-        *slot = read_u64(buf, 64 + i * 8);
+        let blk = read_u64(buf, 64 + i * 8);
+        if blk < 2 || blk >= total_blocks {
+            return None;
+        }
+        *slot = blk;
     }
     Some(Superblock {
         generation: read_u64(buf, 16),
         total_blocks,
-        alloc_bitmap_block: read_u64(buf, 32),
-        vol_table_block: read_u64(buf, 40),
+        alloc_bitmap_block,
+        vol_table_blocks,
         hash_index_blocks,
         next_vol_id: read_u64(buf, 48),
         next_token: read_u64(buf, 56),
     })
+}
+
+/// Returns `Ok(true)` only if every single byte across `0..total_blocks` is strictly zero.
+pub fn is_partition_blank(dev: &mut impl BlockDevice, total_blocks: u64) -> Result<bool, FsError> {
+    if total_blocks < 32 || total_blocks as usize > MAX_BLOCKS {
+        return Ok(false);
+    }
+    let mut buf = [0u8; BLOCK_SIZE];
+    for blk in 0..total_blocks {
+        dev.read_block(blk, &mut buf)?;
+        if buf.iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub fn validate_name(name: &str) -> Result<[u8; MAX_NAME_LEN], FsError> {
@@ -208,8 +246,8 @@ pub fn validate_name(name: &str) -> Result<[u8; MAX_NAME_LEN], FsError> {
     Ok(out)
 }
 
-fn decode_vol_table_into(buf: &[u8; BLOCK_SIZE], out: &mut [VolumeEntry; MAX_VOLUMES]) {
-    for (i, v) in out.iter_mut().enumerate() {
+fn decode_vol_table_chunk_into(buf: &[u8; BLOCK_SIZE], out: &mut [VolumeEntry]) {
+    for (i, v) in out.iter_mut().take(VOLS_PER_BLOCK).enumerate() {
         let o = i * 64;
         v.vol_id = read_u64(buf, o);
         v.quota_bytes = read_u64(buf, o + 8);
@@ -220,9 +258,9 @@ fn decode_vol_table_into(buf: &[u8; BLOCK_SIZE], out: &mut [VolumeEntry; MAX_VOL
     }
 }
 
-fn encode_vol_table(vols: &[VolumeEntry; MAX_VOLUMES], buf: &mut [u8; BLOCK_SIZE]) {
+fn encode_vol_table_chunk(vols: &[VolumeEntry], buf: &mut [u8; BLOCK_SIZE]) {
     buf.fill(0);
-    for (i, v) in vols.iter().enumerate() {
+    for (i, v) in vols.iter().take(VOLS_PER_BLOCK).enumerate() {
         if v.vol_id == 0 {
             continue;
         }
@@ -285,6 +323,7 @@ pub struct CowFs {
     volumes: [VolumeEntry; MAX_VOLUMES],
     hash_table: [HashEntry; HASH_CAPACITY],
     files_scratch: [FileEntry; MAX_FILES_PER_VOL],
+    map_scratch: [u8; BLOCK_SIZE],
     scratch_a: [u8; BLOCK_SIZE],
     scratch_b: [u8; BLOCK_SIZE],
     scratch_c: [u8; BLOCK_SIZE],
@@ -313,6 +352,7 @@ impl CowFs {
                 block_count: 0,
                 _pad: 0,
             }; MAX_FILES_PER_VOL],
+            map_scratch: [0; BLOCK_SIZE],
             scratch_a: [0; BLOCK_SIZE],
             scratch_b: [0; BLOCK_SIZE],
             scratch_c: [0; BLOCK_SIZE],
@@ -474,13 +514,13 @@ impl CowFs {
         if total_blocks < 32 || total_blocks as usize > MAX_BLOCKS {
             return Err(FsError::Unsupported);
         }
-        // Reset strictly in place to avoid materializing a ~60 KiB `CowFs` temporary on stack.
         self.sb = Superblock::empty();
         self.alloc_bitmap.fill(0);
         self.prev_live_bitmap.fill(0);
         self.volumes.fill(VolumeEntry::default());
         self.hash_table.fill(HashEntry::empty());
         self.files_scratch.fill(FileEntry::default());
+        self.map_scratch.fill(0);
         self.scratch_a.fill(0);
         self.scratch_b.fill(0);
         self.scratch_c.fill(0);
@@ -520,10 +560,15 @@ impl CowFs {
         self.alloc_bitmap.copy_from_slice(&self.scratch_a);
         self.prev_live_bitmap.copy_from_slice(&self.scratch_a);
 
-        dev.read_block(chosen.vol_table_block, &mut self.scratch_a)?;
-        decode_vol_table_into(&self.scratch_a, &mut self.volumes);
+        for (bi, &blk) in chosen.vol_table_blocks.iter().enumerate() {
+            dev.read_block(blk, &mut self.scratch_a)?;
+            let start = bi * VOLS_PER_BLOCK;
+            decode_vol_table_chunk_into(
+                &self.scratch_a,
+                &mut self.volumes[start..start + VOLS_PER_BLOCK],
+            );
+        }
 
-        // Clear in place to avoid placing a 32 KiB array temporary on the user stack.
         self.hash_table.fill(HashEntry::empty());
         for (bi, &blk) in chosen.hash_index_blocks.iter().enumerate() {
             dev.read_block(blk, &mut self.scratch_a)?;
@@ -548,13 +593,21 @@ impl CowFs {
 
     #[inline(never)]
     fn commit(&mut self, dev: &mut impl BlockDevice) -> Result<(), FsError> {
-        let old_vol_blk = self.sb.vol_table_block;
+        let old_vol_blks = self.sb.vol_table_blocks;
         let old_hash_blks = self.sb.hash_index_blocks;
         let old_bm_blk = self.sb.alloc_bitmap_block;
 
-        let new_vol_blk = self.alloc_block()?;
-        encode_vol_table(&self.volumes, &mut self.scratch_a);
-        dev.write_block(new_vol_blk, &self.scratch_a)?;
+        let mut new_vol_blks = [0u64; VOL_TABLE_BLOCKS];
+        for (bi, slot) in new_vol_blks.iter_mut().enumerate() {
+            let blk = self.alloc_block()?;
+            let start = bi * VOLS_PER_BLOCK;
+            encode_vol_table_chunk(
+                &self.volumes[start..start + VOLS_PER_BLOCK],
+                &mut self.scratch_a,
+            );
+            dev.write_block(blk, &self.scratch_a)?;
+            *slot = blk;
+        }
 
         let mut new_hash_blks = [0u64; HASH_INDEX_BLOCKS];
         for (bi, slot) in new_hash_blks.iter_mut().enumerate() {
@@ -575,7 +628,9 @@ impl CowFs {
         }
 
         let new_bm_blk = self.alloc_block()?;
-        self.free_block(old_vol_blk);
+        for old_v in old_vol_blks {
+            self.free_block(old_v);
+        }
         for old_h in old_hash_blks {
             self.free_block(old_h);
         }
@@ -588,7 +643,7 @@ impl CowFs {
         dev.flush()?;
 
         self.sb.generation = self.sb.generation.wrapping_add(1);
-        self.sb.vol_table_block = new_vol_blk;
+        self.sb.vol_table_blocks = new_vol_blks;
         self.sb.hash_index_blocks = new_hash_blks;
         self.sb.alloc_bitmap_block = new_bm_blk;
 
@@ -694,7 +749,9 @@ impl CowFs {
                 dev.read_block(f.map_block, &mut self.scratch_a)?;
                 for bi in 0..(f.block_count as usize) {
                     let data_blk = read_u64(&self.scratch_a, bi * 8);
-                    self.dec_data_ref(dev, data_blk, secure_zero)?;
+                    if data_blk != 0 {
+                        self.dec_data_ref(dev, data_blk, secure_zero)?;
+                    }
                 }
                 if secure_zero {
                     dev.write_block(f.map_block, &ZERO_BLOCK)?;
@@ -761,18 +818,49 @@ impl CowFs {
     }
 
     #[inline(never)]
-    pub fn write_file(
+    pub fn file_size(
         &mut self,
         dev: &mut impl BlockDevice,
         token: u64,
         name: &str,
-        data: &[u8],
-    ) -> Result<(), FsError> {
+    ) -> Result<u64, FsError> {
         let norm_name = validate_name(name)?;
-        let blocks_needed = data.len().div_ceil(BLOCK_SIZE);
-        if blocks_needed > MAX_BLOCKS_PER_FILE {
+        let idx = self.find_vol_idx_by_token(token)?;
+        let active_root = self.volumes[idx].active_root_block;
+
+        dev.read_block(active_root, &mut self.scratch_a)?;
+        decode_vol_root_into(&self.scratch_a, &mut self.files_scratch)?;
+        let f = self
+            .files_scratch
+            .iter()
+            .find(|f| f.name == norm_name)
+            .ok_or(FsError::NotFound)?;
+        Ok(f.size)
+    }
+
+    /// Writes `data` at arbitrary byte `offset` inside `name`, preserving untouched bytes.
+    /// When `truncate_after` is `true`, the file size is set to `offset + data.len()`.
+    /// When `false`, the file size becomes `old_size.max(offset + data.len())` and any gap
+    /// past `old_size` is zero-filled using deduplicated zero blocks.
+    #[inline(never)]
+    pub fn write_file_at(
+        &mut self,
+        dev: &mut impl BlockDevice,
+        token: u64,
+        name: &str,
+        offset: u64,
+        data: &[u8],
+        truncate_after: bool,
+    ) -> Result<u64, FsError> {
+        let norm_name = validate_name(name)?;
+        let max_file_bytes = (MAX_BLOCKS_PER_FILE * BLOCK_SIZE) as u64;
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(FsError::QuotaExceeded)?;
+        if end > max_file_bytes {
             return Err(FsError::QuotaExceeded);
         }
+
         let idx = self.find_vol_idx_by_token(token)?;
         let v = self.volumes[idx];
 
@@ -781,10 +869,27 @@ impl CowFs {
 
         let existing_pos = self.files_scratch.iter().position(|f| f.name == norm_name);
         let old_size = existing_pos.map(|p| self.files_scratch[p].size).unwrap_or(0);
+        let old_map = existing_pos
+            .map(|p| self.files_scratch[p].map_block)
+            .unwrap_or(0);
+        let old_cnt = existing_pos
+            .map(|p| self.files_scratch[p].block_count as usize)
+            .unwrap_or(0);
+
+        let new_size = if truncate_after {
+            end
+        } else {
+            old_size.max(end)
+        };
+
+        if existing_pos.is_some() && data.is_empty() && new_size == old_size {
+            return Ok(old_size);
+        }
+
         let new_used = v
             .used_bytes
             .saturating_sub(old_size)
-            .saturating_add(data.len() as u64);
+            .saturating_add(new_size);
         if new_used > v.quota_bytes {
             return Err(FsError::QuotaExceeded);
         }
@@ -798,62 +903,215 @@ impl CowFs {
                 .ok_or(FsError::TableFull)?,
         };
 
-        if let Some(p) = existing_pos {
-            let old_map = self.files_scratch[p].map_block;
-            let old_cnt = self.files_scratch[p].block_count as usize;
-            if old_map != 0 {
-                dev.read_block(old_map, &mut self.scratch_a)?;
-                for bi in 0..old_cnt {
-                    let data_blk = read_u64(&self.scratch_a, bi * 8);
-                    self.dec_data_ref(dev, data_blk, false)?;
+        // Keep original map untouched in `scratch_a` (never written by `put_data_block_from_scratch_b`)
+        // while building the updated map in `map_scratch`.
+        if old_map != 0 {
+            dev.read_block(old_map, &mut self.scratch_a)?;
+            self.map_scratch.copy_from_slice(&self.scratch_a);
+        } else {
+            self.map_scratch.fill(0);
+        }
+
+        let new_cnt = (new_size as usize).div_ceil(BLOCK_SIZE);
+        let mut written_mask = [0u8; MAX_BLOCKS_PER_FILE / 8];
+        let mut new_map_blk = 0u64;
+        let mut new_root_blk = 0u64;
+
+        let build_res = (|| -> Result<(), FsError> {
+            let data_start_bi = (offset as usize) / BLOCK_SIZE;
+            let data_end_bi = (end as usize).div_ceil(BLOCK_SIZE);
+
+            // If extending past `old_size`, ensure any partial tail in the old last block is zeroed.
+            if new_size > old_size && old_cnt > 0 {
+                let tail_off = (old_size as usize) % BLOCK_SIZE;
+                if tail_off != 0 {
+                    let last_old_bi = old_cnt - 1;
+                    if last_old_bi < data_start_bi {
+                        let old_blk = read_u64(&self.scratch_a, last_old_bi * 8);
+                        if old_blk != 0 {
+                            dev.read_block(old_blk, &mut self.scratch_b)?;
+                        } else {
+                            self.scratch_b.fill(0);
+                        }
+                        self.scratch_b[tail_off..].fill(0);
+                        let new_blk = self.put_data_block_from_scratch_b(dev)?;
+                        write_u64(&mut self.map_scratch, last_old_bi * 8, new_blk);
+                        written_mask[last_old_bi / 8] |= 1 << (last_old_bi % 8);
+                    }
                 }
-                self.free_block(old_map);
+            }
+
+            // Fill sparse zero gap blocks between `old_cnt` and `data_start_bi` (or `new_cnt` when extending with empty data).
+            if new_size > old_size {
+                let gap_end = if !data.is_empty() {
+                    data_start_bi.min(new_cnt)
+                } else {
+                    new_cnt
+                };
+                for bi in old_cnt..gap_end {
+                    self.scratch_b.fill(0);
+                    let new_blk = self.put_data_block_from_scratch_b(dev)?;
+                    write_u64(&mut self.map_scratch, bi * 8, new_blk);
+                    written_mask[bi / 8] |= 1 << (bi % 8);
+                }
+            }
+
+            // Write every block covered by `[offset, end)`.
+            if !data.is_empty() {
+                for bi in data_start_bi..data_end_bi {
+                    let blk_file_start = (bi * BLOCK_SIZE) as u64;
+                    let blk_file_end = blk_file_start + (BLOCK_SIZE as u64);
+
+                    let write_start = offset.max(blk_file_start);
+                    let write_end = end.min(blk_file_end);
+                    let in_blk_start = (write_start - blk_file_start) as usize;
+                    let in_blk_end = (write_end - blk_file_start) as usize;
+                    let src_start = (write_start - offset) as usize;
+                    let src_end = (write_end - offset) as usize;
+
+                    let is_full_overwrite = in_blk_start == 0 && in_blk_end == BLOCK_SIZE;
+                    if !is_full_overwrite && bi < old_cnt {
+                        let old_blk = read_u64(&self.scratch_a, bi * 8);
+                        if old_blk != 0 {
+                            dev.read_block(old_blk, &mut self.scratch_b)?;
+                        } else {
+                            self.scratch_b.fill(0);
+                        }
+                        if blk_file_end > old_size && old_size >= blk_file_start {
+                            let old_tail = (old_size - blk_file_start) as usize;
+                            self.scratch_b[old_tail..].fill(0);
+                        }
+                    } else if !is_full_overwrite {
+                        self.scratch_b.fill(0);
+                    }
+
+                    self.scratch_b[in_blk_start..in_blk_end]
+                        .copy_from_slice(&data[src_start..src_end]);
+
+                    if truncate_after && blk_file_end > new_size && new_size >= blk_file_start {
+                        let new_tail = (new_size - blk_file_start) as usize;
+                        self.scratch_b[new_tail..].fill(0);
+                    }
+
+                    let new_blk = self.put_data_block_from_scratch_b(dev)?;
+                    write_u64(&mut self.map_scratch, bi * 8, new_blk);
+                    written_mask[bi / 8] |= 1 << (bi % 8);
+                }
+            }
+
+            // If truncating to a smaller partial block that `data` did not touch, zero its tail.
+            if truncate_after && new_cnt > 0 {
+                let last_new_bi = new_cnt - 1;
+                let new_tail = (new_size as usize) % BLOCK_SIZE;
+                let already_written =
+                    (written_mask[last_new_bi / 8] & (1 << (last_new_bi % 8))) != 0;
+                if new_tail != 0
+                    && new_size < old_size
+                    && !already_written
+                    && last_new_bi < old_cnt
+                {
+                    let old_blk = read_u64(&self.scratch_a, last_new_bi * 8);
+                    if old_blk != 0 {
+                        dev.read_block(old_blk, &mut self.scratch_b)?;
+                    } else {
+                        self.scratch_b.fill(0);
+                    }
+                    self.scratch_b[new_tail..].fill(0);
+                    let new_blk = self.put_data_block_from_scratch_b(dev)?;
+                    write_u64(&mut self.map_scratch, last_new_bi * 8, new_blk);
+                    written_mask[last_new_bi / 8] |= 1 << (last_new_bi % 8);
+                }
+            }
+
+            if new_cnt < old_cnt {
+                for bi in new_cnt..old_cnt {
+                    write_u64(&mut self.map_scratch, bi * 8, 0);
+                }
+            }
+
+            new_map_blk = if new_cnt > 0 {
+                let blk = self.alloc_block()?;
+                dev.write_block(blk, &self.map_scratch)?;
+                blk
+            } else {
+                0
+            };
+
+            self.files_scratch[target_pos] = FileEntry {
+                name: norm_name,
+                size: new_size,
+                map_block: new_map_blk,
+                block_count: new_cnt as u32,
+                _pad: 0,
+            };
+
+            new_root_blk = self.alloc_block()?;
+            encode_vol_root(vol_id, &self.files_scratch, &mut self.scratch_b);
+            dev.write_block(new_root_blk, &self.scratch_b)?;
+            Ok(())
+        })();
+
+        if let Err(e) = build_res {
+            for bi in 0..MAX_BLOCKS_PER_FILE {
+                if (written_mask[bi / 8] & (1 << (bi % 8))) != 0 {
+                    let new_blk = read_u64(&self.map_scratch, bi * 8);
+                    if new_blk != 0 {
+                        let _ = self.dec_data_ref(dev, new_blk, false);
+                    }
+                }
+            }
+            if new_map_blk != 0 {
+                self.free_block(new_map_blk);
+            }
+            if new_root_blk != 0 {
+                self.free_block(new_root_blk);
+            }
+            return Err(e);
+        }
+
+        // Release refcounts for replaced blocks and any truncated tail blocks.
+        for bi in 0..old_cnt {
+            let was_replaced = (written_mask[bi / 8] & (1 << (bi % 8))) != 0;
+            let was_truncated = bi >= new_cnt;
+            if was_replaced || was_truncated {
+                let old_blk = read_u64(&self.scratch_a, bi * 8);
+                if old_blk != 0 {
+                    self.dec_data_ref(dev, old_blk, false)?;
+                }
             }
         }
-
-        self.scratch_a.fill(0);
-        for bi in 0..blocks_needed {
-            let start = bi * BLOCK_SIZE;
-            let end = (start + BLOCK_SIZE).min(data.len());
-            self.scratch_b.fill(0);
-            self.scratch_b[..end - start].copy_from_slice(&data[start..end]);
-            let data_blk = self.put_data_block_from_scratch_b(dev)?;
-            write_u64(&mut self.scratch_a, bi * 8, data_blk);
+        if old_map != 0 {
+            self.free_block(old_map);
         }
-        let new_map_blk = if blocks_needed > 0 {
-            let blk = self.alloc_block()?;
-            dev.write_block(blk, &self.scratch_a)?;
-            blk
-        } else {
-            0
-        };
-
-        self.files_scratch[target_pos] = FileEntry {
-            name: norm_name,
-            size: data.len() as u64,
-            map_block: new_map_blk,
-            block_count: blocks_needed as u32,
-            _pad: 0,
-        };
-
-        let new_root_blk = self.alloc_block()?;
-        encode_vol_root(vol_id, &self.files_scratch, &mut self.scratch_a);
-        dev.write_block(new_root_blk, &self.scratch_a)?;
         self.free_block(v.active_root_block);
 
         self.volumes[idx].active_root_block = new_root_blk;
         self.volumes[idx].used_bytes = new_used;
-        self.commit(dev)
+        self.commit(dev)?;
+        Ok(new_size)
     }
 
     #[inline(never)]
-    pub fn read_file(
+    pub fn write_file(
         &mut self,
         dev: &mut impl BlockDevice,
         token: u64,
         name: &str,
+        data: &[u8],
+    ) -> Result<(), FsError> {
+        self.write_file_at(dev, token, name, 0, data, true).map(|_| ())
+    }
+
+    /// Reads up to `out.len()` bytes starting at `offset`, returning `(bytes_read, total_file_size)`.
+    #[inline(never)]
+    pub fn read_file_at(
+        &mut self,
+        dev: &mut impl BlockDevice,
+        token: u64,
+        name: &str,
+        offset: u64,
         out: &mut [u8],
-    ) -> Result<usize, FsError> {
+    ) -> Result<(usize, u64), FsError> {
         let norm_name = validate_name(name)?;
         let idx = self.find_vol_idx_by_token(token)?;
         let active_root = self.volumes[idx].active_root_block;
@@ -866,24 +1124,46 @@ impl CowFs {
             .find(|f| f.name == norm_name)
             .ok_or(FsError::NotFound)?;
 
-        let total_len = f.size as usize;
-        let to_read = total_len.min(out.len());
-        if to_read == 0 || f.map_block == 0 {
-            return Ok(0);
+        if offset >= f.size || out.is_empty() {
+            return Ok((0, f.size));
+        }
+        if f.map_block == 0 {
+            return Err(FsError::Corrupt);
         }
 
+        let to_read = ((f.size - offset) as usize).min(out.len());
         dev.read_block(f.map_block, &mut self.scratch_b)?;
         let mut copied = 0usize;
-        let mut bi = 0usize;
-        while copied < to_read && bi < f.block_count as usize {
+        let mut bi = (offset / (BLOCK_SIZE as u64)) as usize;
+        let mut in_blk = (offset % (BLOCK_SIZE as u64)) as usize;
+        while copied < to_read {
+            if bi >= f.block_count as usize {
+                return Err(FsError::Corrupt);
+            }
             let blk = read_u64(&self.scratch_b, bi * 8);
-            dev.read_block(blk, &mut self.scratch_a)?;
-            let chunk = (to_read - copied).min(BLOCK_SIZE);
-            out[copied..copied + chunk].copy_from_slice(&self.scratch_a[..chunk]);
+            let chunk = (to_read - copied).min(BLOCK_SIZE - in_blk);
+            if blk == 0 {
+                out[copied..copied + chunk].fill(0);
+            } else {
+                dev.read_block(blk, &mut self.scratch_a)?;
+                out[copied..copied + chunk].copy_from_slice(&self.scratch_a[in_blk..in_blk + chunk]);
+            }
             copied += chunk;
             bi += 1;
+            in_blk = 0;
         }
-        Ok(copied)
+        Ok((copied, f.size))
+    }
+
+    #[inline(never)]
+    pub fn read_file(
+        &mut self,
+        dev: &mut impl BlockDevice,
+        token: u64,
+        name: &str,
+        out: &mut [u8],
+    ) -> Result<usize, FsError> {
+        self.read_file_at(dev, token, name, 0, out).map(|(n, _)| n)
     }
 
     #[inline(never)]
@@ -910,7 +1190,9 @@ impl CowFs {
             dev.read_block(old_file.map_block, &mut self.scratch_a)?;
             for bi in 0..(old_file.block_count as usize) {
                 let data_blk = read_u64(&self.scratch_a, bi * 8);
-                self.dec_data_ref(dev, data_blk, false)?;
+                if data_blk != 0 {
+                    self.dec_data_ref(dev, data_blk, false)?;
+                }
             }
             self.free_block(old_file.map_block);
         }
@@ -957,7 +1239,9 @@ impl CowFs {
             dev.read_block(map_blk, &mut self.scratch_b)?;
             for bi in 0..block_count {
                 let data_blk = read_u64(&self.scratch_b, bi * 8);
-                self.inc_data_ref(data_blk);
+                if data_blk != 0 {
+                    self.inc_data_ref(data_blk);
+                }
             }
             let snap_map_blk = self.alloc_block()?;
             dev.write_block(snap_map_blk, &self.scratch_b)?;
@@ -1100,5 +1384,165 @@ mod tests {
         let mut buf = [0u8; 32];
         let n = recovered.read_file(&mut disk, t1, "safe.txt", &mut buf).unwrap();
         assert_eq!(&buf[..n], b"committed");
+    }
+
+    #[test]
+    fn blank_check_and_corrupt_superblock_rejected() {
+        let mut blank = MemDisk::new(64);
+        assert_eq!(is_partition_blank(&mut blank, 64), Ok(true));
+
+        blank.blocks[63][BLOCK_SIZE - 1] = 1;
+        assert_eq!(is_partition_blank(&mut blank, 64), Ok(false));
+
+        let mut disk = MemDisk::new(64);
+        let mut fs = Box::new(CowFs::empty());
+        fs.format_in_place(&mut disk, 64).unwrap();
+        disk.blocks[0][0] ^= 0xFF;
+        disk.blocks[1][0] ^= 0xFF;
+        assert_eq!(fs.mount_in_place(&mut disk), Err(FsError::Corrupt));
+        assert_eq!(is_partition_blank(&mut disk, 64), Ok(false));
+
+        let mut crafted = [0u8; BLOCK_SIZE];
+        crafted[0..8].copy_from_slice(&SUPERBLOCK_MAGIC);
+        write_u32(&mut crafted, 8, COWFS_VERSION);
+        write_u32(&mut crafted, 12, BLOCK_SIZE as u32);
+        write_u64(&mut crafted, 24, 64);
+        write_u64(&mut crafted, 32, 2);
+        for i in 0..VOL_TABLE_BLOCKS {
+            write_u64(&mut crafted, 128 + i * 8, 999);
+        }
+        let csum = blake2b_256(&crafted[..BLOCK_SIZE - 32]);
+        crafted[BLOCK_SIZE - 32..].copy_from_slice(&csum);
+        assert!(decode_superblock(&crafted).is_none());
+    }
+
+    #[test]
+    fn supports_over_128_volumes_zero_leak() {
+        let mut disk = MemDisk::new(1024);
+        let mut fs = Box::new(CowFs::empty());
+        fs.format_in_place(&mut disk, 1024).unwrap();
+        let baseline = fs.stats();
+
+        let mut vids = Vec::new();
+        for i in 0..130usize {
+            let vid = fs.create_volume(&mut disk, 8192).unwrap();
+            let tok = fs.open_volume_token(vid).unwrap();
+            let mut payload = [0u8; 8];
+            payload.copy_from_slice(&(i as u64).to_le_bytes());
+            fs.write_file(&mut disk, tok, "id.bin", &payload).unwrap();
+            vids.push(vid);
+        }
+        assert_eq!(fs.stats().volume_count, 130);
+
+        let mut remounted = Box::new(CowFs::empty());
+        remounted.mount_in_place(&mut disk).unwrap();
+        assert_eq!(remounted.stats().volume_count, 130);
+        let tok_last = remounted.open_volume_token(vids[129]).unwrap();
+        let mut out = [0u8; 8];
+        let got = remounted.read_file(&mut disk, tok_last, "id.bin", &mut out).unwrap();
+        assert_eq!(got, 8);
+        assert_eq!(u64::from_le_bytes(out), 129);
+
+        for vid in vids {
+            remounted.delete_volume(&mut disk, vid).unwrap();
+        }
+        let after = remounted.stats();
+        assert_eq!(after.volume_count, baseline.volume_count);
+        assert_eq!(after.allocated_blocks, baseline.allocated_blocks);
+        assert_eq!(after.hash_entries, baseline.hash_entries);
+    }
+
+    #[test]
+    fn chunked_offset_read_write_unaligned_sparse_and_truncate() {
+        let mut disk = MemDisk::new(512);
+        let mut fs = Box::new(CowFs::empty());
+        fs.format_in_place(&mut disk, 512).unwrap();
+        let baseline = fs.stats();
+
+        let vid = fs.create_volume(&mut disk, 512 * 1024).unwrap();
+        let tok = fs.open_volume_token(vid).unwrap();
+
+        // 200 KiB written in unaligned 65,472-byte IPC-sized chunks.
+        let total = 204_800usize;
+        let expected: Vec<u8> = (0..total)
+            .map(|i| ((i.wrapping_mul(31)) ^ (i >> 8)) as u8)
+            .collect();
+        let chunk = 65_472usize;
+        let mut off = 0usize;
+        while off < total {
+            let end = (off + chunk).min(total);
+            let is_last = end == total;
+            let sz = fs
+                .write_file_at(&mut disk, tok, "large.bin", off as u64, &expected[off..end], is_last)
+                .unwrap();
+            assert_eq!(sz, end as u64);
+            off = end;
+        }
+        assert_eq!(fs.file_size(&mut disk, tok, "large.bin"), Ok(total as u64));
+
+        // Snapshot, then patch across chunk boundary (65,472) and block boundary (65,536).
+        fs.snapshot(&mut disk, tok).unwrap();
+        let patch = [0xA5u8; 200];
+        let patched_sz = fs
+            .write_file_at(&mut disk, tok, "large.bin", 65_400, &patch, false)
+            .unwrap();
+        assert_eq!(patched_sz, total as u64);
+
+        let mut read_back = vec![0u8; total];
+        let (got, fsz) = fs.read_file_at(&mut disk, tok, "large.bin", 0, &mut read_back).unwrap();
+        assert_eq!(got, total);
+        assert_eq!(fsz, total as u64);
+        assert_eq!(&read_back[..65_400], &expected[..65_400]);
+        assert_eq!(&read_back[65_400..65_600], &patch);
+        assert_eq!(&read_back[65_600..], &expected[65_600..]);
+
+        // Unaligned read past EOF returns (0, total).
+        let mut eof_buf = [0u8; 16];
+        assert_eq!(
+            fs.read_file_at(&mut disk, tok, "large.bin", 300_000, &mut eof_buf),
+            Ok((0, total as u64))
+        );
+
+        // Quota enforcement rejects write beyond volume quota without mutating file.
+        assert_eq!(
+            fs.write_file_at(&mut disk, tok, "large.bin", 510 * 1024, &[1u8; 4096], false),
+            Err(FsError::QuotaExceeded)
+        );
+        assert_eq!(fs.file_size(&mut disk, tok, "large.bin"), Ok(total as u64));
+
+        // Sparse extension zero-fills intermediate bytes cleanly.
+        fs.write_file_at(&mut disk, tok, "sparse.bin", 10, b"HI", false).unwrap();
+        fs.write_file_at(&mut disk, tok, "sparse.bin", 10_000, b"END", false).unwrap();
+        let mut sp = vec![0xEEu8; 10_003];
+        let (sp_got, sp_sz) = fs.read_file_at(&mut disk, tok, "sparse.bin", 0, &mut sp).unwrap();
+        assert_eq!(sp_got, 10_003);
+        assert_eq!(sp_sz, 10_003);
+        assert!(sp[..10].iter().all(|&b| b == 0));
+        assert_eq!(&sp[10..12], b"HI");
+        assert!(sp[12..10_000].iter().all(|&b| b == 0));
+        assert_eq!(&sp[10_000..10_003], b"END");
+
+        // Truncate `large.bin` to 70,000 bytes (partial block boundary).
+        assert_eq!(fs.write_file_at(&mut disk, tok, "large.bin", 70_000, &[], true), Ok(70_000));
+        let mut trunc_buf = vec![0u8; 70_000];
+        let (tg, tsz) = fs.read_file_at(&mut disk, tok, "large.bin", 0, &mut trunc_buf).unwrap();
+        assert_eq!(tg, 70_000);
+        assert_eq!(tsz, 70_000);
+        assert_eq!(&trunc_buf[65_400..65_600], &patch);
+        assert_eq!(&trunc_buf[65_600..70_000], &expected[65_600..70_000]);
+
+        // Rollback restores pre-patch 200 KiB file and removes `sparse.bin`.
+        fs.rollback(&mut disk, tok).unwrap();
+        assert_eq!(fs.file_size(&mut disk, tok, "sparse.bin"), Err(FsError::NotFound));
+        let (rb_got, rb_sz) = fs.read_file_at(&mut disk, tok, "large.bin", 0, &mut read_back).unwrap();
+        assert_eq!(rb_got, total);
+        assert_eq!(rb_sz, total as u64);
+        assert_eq!(read_back, expected);
+
+        fs.delete_volume(&mut disk, vid).unwrap();
+        let after = fs.stats();
+        assert_eq!(after.volume_count, baseline.volume_count);
+        assert_eq!(after.allocated_blocks, baseline.allocated_blocks);
+        assert_eq!(after.hash_entries, baseline.hash_entries);
     }
 }

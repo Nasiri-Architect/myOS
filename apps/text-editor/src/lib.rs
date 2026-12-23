@@ -18,9 +18,10 @@ fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
 }
 
 const DEFAULT_NOTE: &[u8] = "سلام MyOS! ویرایشگر فارسی و English".as_bytes();
+const BUF_CAP: usize = 4096;
 
 struct EditorState {
-    buf: [u8; 256],
+    buf: [u8; BUF_CAP],
     len: usize,
     dirty: bool,
 }
@@ -30,7 +31,7 @@ struct StateCell(UnsafeCell<EditorState>);
 unsafe impl Sync for StateCell {}
 
 static STATE: StateCell = StateCell(UnsafeCell::new(EditorState {
-    buf: [0; 256],
+    buf: [0; BUF_CAP],
     len: 0,
     dirty: true,
 }));
@@ -40,12 +41,12 @@ pub extern "C" fn app_init() {
     // SAFETY: Single-threaded WASM guest access to `STATE`.
     let st = unsafe { &mut *STATE.0.get() };
     let existing = vol_read("note.txt", &mut st.buf);
-    if existing > 0 {
-        st.len = existing as usize;
+    if existing >= 0 {
+        st.len = (existing as usize).min(BUF_CAP);
         let _ = log("[wasm:editor] Loaded saved note.txt from own volume");
     } else {
-        let n = DEFAULT_NOTE.len();
-        st.buf[..n].copy_from_slice(DEFAULT_NOTE);
+        let n = DEFAULT_NOTE.len().min(BUF_CAP);
+        st.buf[..n].copy_from_slice(&DEFAULT_NOTE[..n]);
         st.len = n;
         if vol_write("note.txt", &st.buf[..n]) == ERR_OK {
             let _ = log("[wasm:editor] Initialized and saved note.txt");
@@ -72,9 +73,19 @@ pub extern "C" fn app_event(kind: i32, _w0: i32, w1: i32, _w2: i32) {
                     while st.len > 0 && (st.buf[st.len] & 0xC0) == 0x80 {
                         st.len -= 1;
                     }
+                    let _ = vol_write("note.txt", &st.buf[..st.len]);
                     st.dirty = true;
                 }
-            } else if ch != '\0' && ch != '\n' {
+            } else if ch == '\t' {
+                const TAB_SPACES: &[u8] = b"    ";
+                if st.len + TAB_SPACES.len() <= st.buf.len() {
+                    let end = st.len + TAB_SPACES.len();
+                    st.buf[st.len..end].copy_from_slice(TAB_SPACES);
+                    st.len = end;
+                    let _ = vol_write("note.txt", &st.buf[..st.len]);
+                    st.dirty = true;
+                }
+            } else if ch != '\0' {
                 let mut tmp = [0u8; 4];
                 let enc = ch.encode_utf8(&mut tmp).as_bytes();
                 if st.len + enc.len() <= st.buf.len() {

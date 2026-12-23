@@ -3,19 +3,21 @@
 #![no_main]
 
 //! Per-app sandboxed WebAssembly host process (`wasmi =2.0.6`, `no_std` + `alloc`).
-//! Requests its own private `cowfs` and `portal` SHM buffers over its badged endpoints.
+//! Verifies every package image against the read-only trusted Ed25519 public key
+//! handed over by `pkgmgr` (`SLOT_PUBKEY_MEM`). Blocks on a kernel notification
+//! capability (P1-10) and swaps exact-size surface caps via ping-pong slots on resize (P1-12).
 
 extern crate alloc;
 
 use alloc::string::String;
 use core::ptr;
 
-use myos_abi::{compositor, fs, perm, portal, wasm_host};
-use pkg_format::verify_and_parse;
+use myos_abi::{compositor, fs, notif, perm, portal, wasm_host};
+use pkg_format::{PKG_HEADER_SIZE, verify_and_parse};
 use text_engine::{RgbColor, TextEngine};
 use userlib::{
-    CAP_NONE, UserHeap, ipc_call, mem_create, mem_map, rdtsc, rights, uprintln, user_entry,
-    yield_now,
+    CAP_NONE, UserHeap, cap_derive, cap_drop, ipc_call, mem_create, mem_map, mem_unmap,
+    notify_create, notify_wait, rdtsc, rights, timer_arm, uprintln, user_entry,
 };
 use wasmi::{Caller, Config, Engine, Linker, Module, Store};
 
@@ -25,6 +27,7 @@ const ERR_NOT_FOUND: i32 = -2;
 const ERR_QUOTA: i32 = -3;
 const ERR_INVALID: i32 = -4;
 const FUEL_PER_CALL: u64 = 5_000_000;
+const APP_TIMER_PERIOD_TICKS: u64 = 25; // 250 ms periodic timer only when guest uses TIME.
 
 #[global_allocator]
 static HEAP: UserHeap = UserHeap::uninit();
@@ -35,8 +38,35 @@ struct HostState {
     has_portal: bool,
     surf_w: u32,
     surf_h: u32,
+    active_surf_slot: u32,
+    spare_surf_slot: u32,
     text_engine: Option<TextEngine<'static>>,
     app_id: String,
+    denied_host_calls: u32,
+    requested_timer: bool,
+}
+
+fn handle_resize_surface(state: &mut HostState, new_w: u32, new_h: u32, cap_transferred: bool) {
+    if cap_transferred {
+        let _ = mem_unmap(wasm_host::SLOT_SELF, compositor::CLIENT_SURFACE_VA);
+        if mem_map(
+            wasm_host::SLOT_SELF,
+            state.spare_surf_slot,
+            compositor::CLIENT_SURFACE_VA,
+            rights::READ | rights::WRITE,
+        ) == 0
+        {
+            let _ = cap_drop(state.active_surf_slot);
+            core::mem::swap(&mut state.active_surf_slot, &mut state.spare_surf_slot);
+            state.surf_w = new_w;
+            state.surf_h = new_h;
+        } else {
+            let _ = cap_drop(state.spare_surf_slot);
+        }
+    } else {
+        state.surf_w = new_w;
+        state.surf_h = new_h;
+    }
 }
 
 fn read_wasm_bytes(
@@ -125,6 +155,8 @@ fn register_host_api(linker: &mut Linker<HostState>) {
             "poll_event",
             |mut caller: Caller<'_, HostState>, out_ptr: i32| -> i32 {
                 let allow_input = (caller.data().granted & perm::INPUT) != 0;
+                let spare = caller.data().spare_surf_slot;
+                let _ = cap_drop(spare);
                 let mut raw = [0i32; 4];
                 if let Ok(ev) = ipc_call(
                     wasm_host::SLOT_COMP_EP,
@@ -133,7 +165,7 @@ fn register_host_api(linker: &mut Linker<HostState>) {
                     0,
                     0,
                     CAP_NONE,
-                    CAP_NONE,
+                    spare,
                 ) {
                     let is_input =
                         ev.label == compositor::EV_KEY_DOWN || ev.label == compositor::EV_MOUSE_BTN;
@@ -141,9 +173,12 @@ fn register_host_api(linker: &mut Linker<HostState>) {
                         raw[0] = compositor::EV_NONE as i32;
                     } else {
                         if ev.label == compositor::EV_RESIZE {
-                            let d = caller.data_mut();
-                            d.surf_w = ev.w0 as u32;
-                            d.surf_h = ev.w1 as u32;
+                            handle_resize_surface(
+                                caller.data_mut(),
+                                ev.w0 as u32,
+                                ev.w1 as u32,
+                                ev.cap_transferred,
+                            );
                         }
                         raw = [ev.label as i32, ev.w0 as i32, ev.w1 as i32, ev.w2 as i32];
                     }
@@ -172,6 +207,8 @@ fn register_host_api(linker: &mut Linker<HostState>) {
              len: i32|
              -> i32 {
                 if (caller.data().granted & perm::TEXT) == 0 {
+                    caller.data_mut().denied_host_calls =
+                        caller.data().denied_host_calls.saturating_add(1);
                     return ERR_UNSUPPORTED;
                 }
                 let Some(text_bytes) = read_wasm_bytes(&mut caller, ptr, len) else {
@@ -219,6 +256,8 @@ fn register_host_api(linker: &mut Linker<HostState>) {
             "fs_write",
             |mut caller: Caller<'_, HostState>, np: i32, nl: i32, dp: i32, dl: i32| -> i32 {
                 if (caller.data().granted & perm::STORAGE) == 0 || !caller.data().has_vol {
+                    caller.data_mut().denied_host_calls =
+                        caller.data().denied_host_calls.saturating_add(1);
                     return ERR_UNSUPPORTED;
                 }
                 let (Some(nb), Some(db)) = (
@@ -257,6 +296,8 @@ fn register_host_api(linker: &mut Linker<HostState>) {
             "fs_read",
             |mut caller: Caller<'_, HostState>, np: i32, nl: i32, op: i32, max: i32| -> i32 {
                 if (caller.data().granted & perm::STORAGE) == 0 || !caller.data().has_vol {
+                    caller.data_mut().denied_host_calls =
+                        caller.data().denied_host_calls.saturating_add(1);
                     return ERR_UNSUPPORTED;
                 }
                 let Some(nb) = read_wasm_bytes(&mut caller, np, nl) else {
@@ -310,6 +351,8 @@ fn register_host_api(linker: &mut Linker<HostState>) {
             "portal_export",
             |mut caller: Caller<'_, HostState>, np: i32, nl: i32, dp: i32, dl: i32| -> i32 {
                 if (caller.data().granted & perm::PORTAL) == 0 || !caller.data().has_portal {
+                    caller.data_mut().denied_host_calls =
+                        caller.data().denied_host_calls.saturating_add(1);
                     return ERR_UNSUPPORTED;
                 }
                 let (Some(nb), Some(db)) = (
@@ -347,6 +390,8 @@ fn register_host_api(linker: &mut Linker<HostState>) {
             "portal_import",
             |mut caller: Caller<'_, HostState>, np: i32, nmax: i32, dp: i32, dmax: i32| -> i32 {
                 if (caller.data().granted & perm::PORTAL) == 0 || !caller.data().has_portal {
+                    caller.data_mut().denied_host_calls =
+                        caller.data().denied_host_calls.saturating_add(1);
                     return ERR_UNSUPPORTED;
                 }
                 match ipc_call(
@@ -382,10 +427,13 @@ fn register_host_api(linker: &mut Linker<HostState>) {
         )
         .unwrap();
     linker
-        .func_wrap("myos", "time_ticks", |caller: Caller<'_, HostState>| -> i64 {
+        .func_wrap("myos", "time_ticks", |mut caller: Caller<'_, HostState>| -> i64 {
             if (caller.data().granted & perm::TIME) == 0 {
+                caller.data_mut().denied_host_calls =
+                    caller.data().denied_host_calls.saturating_add(1);
                 return ERR_UNSUPPORTED as i64;
             }
+            caller.data_mut().requested_timer = true;
             rdtsc() as i64
         })
         .unwrap();
@@ -395,6 +443,8 @@ fn register_host_api(linker: &mut Linker<HostState>) {
             "log_write",
             |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| -> i32 {
                 if (caller.data().granted & perm::LOG) == 0 {
+                    caller.data_mut().denied_host_calls =
+                        caller.data().denied_host_calls.saturating_add(1);
                     return ERR_UNSUPPORTED;
                 }
                 let Some(bytes) = read_wasm_bytes(&mut caller, ptr, len) else {
@@ -458,7 +508,7 @@ fn bind_private_vol_shm() -> bool {
 fn wasm_host_main(arg0: u64) -> i64 {
     let t_start = rdtsc();
     let granted_mask = (arg0 & 0xFFFF_FFFF) as u32;
-    let pkg_len = (arg0 >> 32) as usize;
+    let passed_len = (arg0 >> 32) as usize;
 
     assert_eq!(mem_create(wasm_host::HEAP_PAGES, wasm_host::SLOT_HEAP), 0);
     assert_eq!(
@@ -477,26 +527,65 @@ fn wasm_host_main(arg0: u64) -> i64 {
         );
     }
 
-    assert_eq!(
-        mem_map(wasm_host::SLOT_SELF, wasm_host::SLOT_PKG_MEM, wasm_host::PKG_VA, rights::READ),
-        0
-    );
-    let pkg_bytes = unsafe { core::slice::from_raw_parts(wasm_host::PKG_VA as *const u8, pkg_len) };
-
-    if pkg_bytes.len() < 48 {
+    if mem_map(
+        wasm_host::SLOT_SELF,
+        wasm_host::SLOT_PUBKEY_MEM,
+        wasm_host::PUBKEY_VA,
+        rights::READ,
+    ) != 0
+    {
+        uprintln!("[wasm-host] REJECTED package: missing trusted public key capability");
         return -1;
     }
-    let mut pk = [0u8; 32];
-    pk.copy_from_slice(&pkg_bytes[16..48]);
-    let verified = match verify_and_parse(pkg_bytes, &pk) {
+    let trusted_pubkey: [u8; 32] = unsafe { *(wasm_host::PUBKEY_VA as *const [u8; 32]) };
+
+    if mem_map(
+        wasm_host::SLOT_SELF,
+        wasm_host::SLOT_PKG_MEM,
+        wasm_host::PKG_VA,
+        rights::READ,
+    ) != 0
+    {
+        uprintln!("[wasm-host] REJECTED package: failed mapping package image");
+        return -1;
+    }
+
+    let hdr = unsafe { core::slice::from_raw_parts(wasm_host::PKG_VA as *const u8, PKG_HEADER_SIZE) };
+    let payload_len = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+    let Some(header_total) = PKG_HEADER_SIZE.checked_add(payload_len) else {
+        uprintln!("[wasm-host] REJECTED package: header length overflow");
+        return -1;
+    };
+    let pkg_len = if passed_len == 0 {
+        header_total
+    } else if passed_len == header_total {
+        passed_len
+    } else {
+        uprintln!("[wasm-host] REJECTED package: size mismatch");
+        return -1;
+    };
+    if pkg_len < PKG_HEADER_SIZE || pkg_len > wasm_host::MAX_PKG_BYTES {
+        uprintln!("[wasm-host] REJECTED package: invalid size {pkg_len}");
+        return -1;
+    }
+
+    let pkg_bytes = unsafe { core::slice::from_raw_parts(wasm_host::PKG_VA as *const u8, pkg_len) };
+    let verified = match verify_and_parse(pkg_bytes, &trusted_pubkey) {
         Ok(v) => v,
         Err(e) => {
-            uprintln!("[wasm-host] ERROR parsing package: {e:?}");
+            uprintln!("[wasm-host] REJECTED package: {e:?}");
             return -1;
         }
     };
+    if verified.wasm.is_empty() || verified.wasm.len() > fs::MAX_DATA_LEN {
+        uprintln!(
+            "[wasm-host] REJECTED package '{}': invalid app.wasm size {}",
+            verified.manifest.id,
+            verified.wasm.len()
+        );
+        return -1;
+    }
 
-    // Fetch private per-client SHM buffers directly over the badged endpoints (P0-1).
     let has_vol = (granted_mask & perm::STORAGE) != 0 && bind_private_vol_shm();
     let has_portal = (granted_mask & perm::PORTAL) != 0 && bind_private_portal_shm();
 
@@ -520,6 +609,27 @@ fn wasm_host_main(arg0: u64) -> i64 {
         ),
         0
     );
+
+    // Include `rights::DERIVE` so compositor can derive its own badged send-only child slot.
+    assert_eq!(notify_create(wasm_host::SLOT_NOTIFY), 0);
+    if cap_derive(
+        wasm_host::SLOT_NOTIFY,
+        rights::SEND | rights::GRANT | rights::DERIVE,
+        notif::EVENT,
+        wasm_host::SLOT_NOTIFY_SEND,
+    ) == 0
+    {
+        let _ = ipc_call(
+            wasm_host::SLOT_COMP_EP,
+            compositor::LABEL_CLIENT_SET_NOTIFY,
+            0,
+            0,
+            0,
+            wasm_host::SLOT_NOTIFY_SEND,
+            CAP_NONE,
+        );
+        let _ = cap_drop(wasm_host::SLOT_NOTIFY_SEND);
+    }
 
     let text_engine = if (granted_mask & perm::TEXT) != 0 && !verified.asset.is_empty() {
         let static_font: &'static [u8] =
@@ -549,8 +659,12 @@ fn wasm_host_main(arg0: u64) -> i64 {
         has_portal,
         surf_w: first.w0 as u32,
         surf_h: first.w1 as u32,
+        active_surf_slot: wasm_host::SLOT_SURF,
+        spare_surf_slot: wasm_host::SLOT_SURF_ALT,
         text_engine,
         app_id: verified.manifest.id.clone(),
+        denied_host_calls: 0,
+        requested_timer: false,
     };
     let mut store = Store::new(&engine, state);
     let _ = store.set_fuel(FUEL_PER_CALL);
@@ -571,15 +685,34 @@ fn wasm_host_main(arg0: u64) -> i64 {
         }
     }
 
+    if store.data().denied_host_calls > 0 {
+        uprintln!(
+            "[wasm-host] '{}' init complete: denied_host_calls={}",
+            store.data().app_id,
+            store.data().denied_host_calls
+        );
+    }
+
     let startup_cycles = rdtsc().saturating_sub(t_start);
     uprintln!(
-        "[wasm-host] Started '{}' granted={:#x} wasm={} B asset={} B heap={} KiB startup_cycles={startup_cycles}",
+        "[wasm-host] Started '{}' [trusted-key OK, cowfs-installed] granted={:#x} wasm={} B asset={} B heap={} KiB startup_cycles={startup_cycles}",
         store.data().app_id,
         granted_mask,
         verified.wasm.len(),
         verified.asset.len(),
         wasm_host::HEAP_PAGES * 4
     );
+
+    let mut timer_armed = false;
+    if store.data().requested_timer && (granted_mask & perm::TIME) != 0 {
+        let _ = timer_arm(
+            wasm_host::SLOT_NOTIFY,
+            notif::TIMER,
+            APP_TIMER_PERIOD_TICKS,
+            APP_TIMER_PERIOD_TICKS,
+        );
+        timer_armed = true;
+    }
 
     let event_fn = instance
         .get_typed_func::<(i32, i32, i32, i32), ()>(&store, "app_event")
@@ -589,22 +722,39 @@ fn wasm_host_main(arg0: u64) -> i64 {
     let mut frames = 0u64;
     let mut frame_cycles_sum = 0u64;
     loop {
-        if let Ok(ev) = ipc_call(
-            wasm_host::SLOT_COMP_EP,
-            compositor::LABEL_CLIENT_POLL,
-            0,
-            0,
-            0,
-            CAP_NONE,
-            CAP_NONE,
-        ) {
-            if ev.label != compositor::EV_NONE {
+        let Ok(bits) = notify_wait(wasm_host::SLOT_NOTIFY) else {
+            return -1;
+        };
+        let mut need_frame = (bits & notif::TIMER) != 0;
+
+        if (bits & notif::EVENT) != 0 {
+            loop {
+                let spare = store.data().spare_surf_slot;
+                let _ = cap_drop(spare);
+                let Ok(ev) = ipc_call(
+                    wasm_host::SLOT_COMP_EP,
+                    compositor::LABEL_CLIENT_POLL,
+                    0,
+                    0,
+                    0,
+                    CAP_NONE,
+                    spare,
+                ) else {
+                    break;
+                };
+                if ev.label == compositor::EV_NONE {
+                    break;
+                }
                 let is_input =
                     ev.label == compositor::EV_KEY_DOWN || ev.label == compositor::EV_MOUSE_BTN;
                 if !is_input || (store.data().granted & perm::INPUT) != 0 {
                     if ev.label == compositor::EV_RESIZE {
-                        store.data_mut().surf_w = ev.w0 as u32;
-                        store.data_mut().surf_h = ev.w1 as u32;
+                        handle_resize_surface(
+                            store.data_mut(),
+                            ev.w0 as u32,
+                            ev.w1 as u32,
+                            ev.cap_transferred,
+                        );
                     }
                     if let Some(ref f) = event_fn {
                         let _ = store.set_fuel(FUEL_PER_CALL);
@@ -616,27 +766,39 @@ fn wasm_host_main(arg0: u64) -> i64 {
                             return -1;
                         }
                     }
+                    need_frame = true;
                 }
             }
         }
-        if let Some(ref f) = frame_fn {
-            let _ = store.set_fuel(FUEL_PER_CALL);
-            let t0 = rdtsc();
-            if let Err(e) = f.call(&mut store, ()) {
-                uprintln!("[wasm-host] app_frame trap in '{}': {e}", store.data().app_id);
-                return -1;
+
+        if need_frame {
+            if let Some(ref f) = frame_fn {
+                let _ = store.set_fuel(FUEL_PER_CALL);
+                let t0 = rdtsc();
+                if let Err(e) = f.call(&mut store, ()) {
+                    uprintln!("[wasm-host] app_frame trap in '{}': {e}", store.data().app_id);
+                    return -1;
+                }
+                frame_cycles_sum = frame_cycles_sum.saturating_add(rdtsc().saturating_sub(t0));
+                frames += 1;
+                if frames == 1 || frames == 100 || frames.is_multiple_of(1000) {
+                    uprintln!(
+                        "[wasm-host] '{}' frames={frames} avg_frame_cycles={}",
+                        store.data().app_id,
+                        frame_cycles_sum / frames
+                    );
+                }
             }
-            frame_cycles_sum = frame_cycles_sum.saturating_add(rdtsc().saturating_sub(t0));
-            frames += 1;
-            if frames == 1 || frames == 1000 || frames.is_multiple_of(50_000) {
-                uprintln!(
-                    "[wasm-host] '{}' frames={frames} avg_frame_cycles={}",
-                    store.data().app_id,
-                    frame_cycles_sum / frames
+            if !timer_armed && store.data().requested_timer && (granted_mask & perm::TIME) != 0 {
+                let _ = timer_arm(
+                    wasm_host::SLOT_NOTIFY,
+                    notif::TIMER,
+                    APP_TIMER_PERIOD_TICKS,
+                    APP_TIMER_PERIOD_TICKS,
                 );
+                timer_armed = true;
             }
         }
-        yield_now();
     }
 }
 

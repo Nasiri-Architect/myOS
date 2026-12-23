@@ -2,8 +2,13 @@
 #![no_std]
 #![no_main]
 
-//! Grid-based desktop compositor with generation-tagged client badges, capability
-//! revocation on removal/crash, and freshly allocated zeroed surfaces per client (P0-2 fix).
+//! Grid-based desktop compositor (P0-2 + P0-6 + P1-10 + P1-12 + P1-13):
+//! - Supports `compositor::MAX_CLIENTS` (32) simultaneous clients with generation-tagged badges.
+//! - Allocates each client's shared surface at its exact needed `(w * h * 4)` page size instead
+//!   of full screen, reallocates cleanly on resize/fullscreen toggle, and zeroes+frees on removal.
+//! - Works at resolutions above 1920x1080 without asserting.
+//! - Uses `Alt+Tab` for focus cycling so plain `Tab` reaches the focused client.
+//! - Enforces user-action gating for fullscreen/focus and event-driven notifications.
 
 mod grid;
 
@@ -12,14 +17,23 @@ use core::ptr;
 use grid::{GridLayout, PixelRect, union_rect};
 use userlib::{
     CAP_NONE, cap_derive, cap_drop, cap_revoke, compositor, display, input, ipc_call, ipc_recv,
-    ipc_reply, mem_create, mem_map, mem_unmap, rights, uprintln, user_entry,
+    ipc_reply, mem_create, mem_map, mem_unmap, notif, notify_signal, rights, uprintln, user_entry,
 };
 
 const MAX_CLIENTS: usize = compositor::MAX_CLIENTS;
 const EV_QUEUE_CAP: usize = 16;
-const CLIENT_MAP_BASE: u64 = 0x0000_0000_6200_0000;
-const CLIENT_MAP_STRIDE: u64 = 0x0000_0000_0100_0000;
+// Placed at 4 GiB with 64 MiB stride (fits up to 4K fullscreen per client) so 32 clients
+// stay completely clear of user heap (0x7000_0000) and stack (0x7FFF_F000).
+const CLIENT_MAP_BASE: u64 = 0x0000_0001_0000_0000;
+const CLIENT_MAP_STRIDE: u64 = 0x0000_0000_0400_0000;
 const CRASH_TIMEOUT_TICKS: u64 = 240;
+const USER_ACTIVATION_WINDOW_TICKS: u64 = 120;
+
+#[inline]
+fn surface_pages_for(w: u32, h: u32) -> u64 {
+    let bytes = (w as u64).saturating_mul(h as u64).saturating_mul(4);
+    bytes.div_ceil(4096).max(1)
+}
 
 #[derive(Copy, Clone)]
 struct QueuedEv {
@@ -45,11 +59,17 @@ struct ClientSlot {
     generation: u64,
     surface_sent: bool,
     surface_pages: u64,
+    surface_w: u32,
+    surface_h: u32,
+    has_notify: bool,
+    notify_slot: u32,
     col: u16,
     row: u16,
     span_w: u16,
     span_h: u16,
     fullscreen: bool,
+    user_activation_pending: bool,
+    user_activation_tick: u64,
     rect: PixelRect,
     surface_va: u64,
     surface_slot: u32,
@@ -69,11 +89,17 @@ impl ClientSlot {
             generation: 0,
             surface_sent: false,
             surface_pages: 0,
+            surface_w: 0,
+            surface_h: 0,
+            has_notify: false,
+            notify_slot: compositor::SLOT_CLIENT_NOTIFY_BASE + idx as u32,
             col: 0,
             row: 0,
             span_w: 1,
             span_h: 1,
             fullscreen: false,
+            user_activation_pending: false,
+            user_activation_tick: 0,
             rect: PixelRect { x: 0, y: 0, w: 0, h: 0 },
             surface_va: CLIENT_MAP_BASE + (idx as u64) * CLIENT_MAP_STRIDE,
             surface_slot: compositor::SLOT_SURFACE_BASE + idx as u32,
@@ -95,6 +121,9 @@ impl ClientSlot {
         self.queue[self.q_tail] = ev;
         self.q_tail = (self.q_tail + 1) % EV_QUEUE_CAP;
         self.q_len += 1;
+        if self.has_notify {
+            let _ = notify_signal(self.notify_slot, notif::EVENT);
+        }
     }
 
     fn pop_ev(&mut self) -> QueuedEv {
@@ -107,30 +136,95 @@ impl ClientSlot {
         ev
     }
 
+    fn release_surface(&mut self) {
+        if self.surface_pages > 0 {
+            unsafe {
+                ptr::write_bytes(
+                    self.surface_va as *mut u8,
+                    0,
+                    (self.surface_pages * 4096) as usize,
+                );
+            }
+            let _ = cap_revoke(self.surface_slot);
+            let _ = mem_unmap(compositor::SLOT_SELF, self.surface_va);
+            let _ = cap_drop(self.surface_slot);
+            self.surface_pages = 0;
+            self.surface_w = 0;
+            self.surface_h = 0;
+        }
+    }
+
+    fn resize_surface(&mut self, new_rect: PixelRect, is_focused: bool) -> bool {
+        let new_pages = surface_pages_for(new_rect.w, new_rect.h);
+        self.rect = new_rect;
+
+        if new_pages == self.surface_pages && self.surface_pages > 0 {
+            self.surface_w = new_rect.w;
+            self.surface_h = new_rect.h;
+            unsafe {
+                ptr::write_bytes(
+                    self.surface_va as *mut u8,
+                    0,
+                    (self.surface_pages * 4096) as usize,
+                );
+            }
+            self.push_ev(QueuedEv {
+                kind: compositor::EV_RESIZE,
+                w0: u64::from(new_rect.w),
+                w1: u64::from(new_rect.h),
+                w2: u64::from(is_focused),
+            });
+            return true;
+        }
+
+        // Release old surface so shrinking immediately frees pages and growing never overflows.
+        self.release_surface();
+
+        if mem_create(new_pages, self.surface_slot) != 0 {
+            return false;
+        }
+        if mem_map(
+            compositor::SLOT_SELF,
+            self.surface_slot,
+            self.surface_va,
+            rights::READ | rights::WRITE,
+        ) != 0
+        {
+            let _ = cap_drop(self.surface_slot);
+            return false;
+        }
+        unsafe {
+            ptr::write_bytes(self.surface_va as *mut u8, 0, (new_pages * 4096) as usize);
+        }
+        self.surface_pages = new_pages;
+        self.surface_w = new_rect.w;
+        self.surface_h = new_rect.h;
+        self.surface_sent = false;
+        if self.has_notify {
+            let _ = notify_signal(self.notify_slot, notif::EVENT);
+        }
+        true
+    }
+
     fn destroy(&mut self) -> PixelRect {
         let old_rect = self.rect;
         if self.active {
             let _ = cap_revoke(self.ep_parent_slot);
             let _ = cap_drop(self.ep_parent_slot);
-            if self.surface_pages > 0 {
-                unsafe {
-                    ptr::write_bytes(
-                        self.surface_va as *mut u8,
-                        0,
-                        (self.surface_pages * 4096) as usize,
-                    );
-                }
-                let _ = cap_revoke(self.surface_slot);
-                let _ = mem_unmap(compositor::SLOT_SELF, self.surface_va);
-                let _ = cap_drop(self.surface_slot);
+            if self.has_notify {
+                let _ = cap_drop(self.notify_slot);
+                self.has_notify = false;
             }
+            self.release_surface();
         }
         self.active = false;
         self.generation = 0;
         self.surface_sent = false;
-        self.surface_pages = 0;
+        self.has_notify = false;
         self.seen_poll = false;
         self.fullscreen = false;
+        self.user_activation_pending = false;
+        self.user_activation_tick = 0;
         self.q_head = 0;
         self.q_tail = 0;
         self.q_len = 0;
@@ -238,10 +332,11 @@ fn compositor_main(_arg0: u64) -> i64 {
     let mut prev_cur = PixelRect { x: cur_x, y: cur_y, w: CURSOR_W as u32, h: CURSOR_H as u32 };
     let mut dirty: Option<PixelRect> = Some(PixelRect { x: 0, y: 0, w: sw, h: sh });
     let mut tick_count: u64 = 0;
+    let mut has_init_notify = false;
 
     uprintln!(
-        "[compositor] Ready: screen={}x{} grid={}x{} cell={}x{} margin=({},{}) [gen-badges + surface revoke/zero]",
-        sw, sh, grid.cols, grid.rows, grid.cell_w, grid.cell_h, grid.margin_x, grid.margin_y
+        "[compositor] Ready: screen={}x{} grid={}x{} cell={}x{} margin=({},{}) max_clients={} [exact-size surfaces + gen-badges + notify]",
+        sw, sh, grid.cols, grid.rows, grid.cell_w, grid.cell_h, grid.margin_x, grid.margin_y, MAX_CLIENTS
     );
 
     let bg_color = enc(15, 23, 42, is_bgr);
@@ -254,39 +349,52 @@ fn compositor_main(_arg0: u64) -> i64 {
             if !c.active {
                 continue;
             }
-            c.rect = grid.client_rect(c.col, c.row, c.span_w, c.span_h, c.fullscreen);
-            c.push_ev(QueuedEv {
-                kind: compositor::EV_RESIZE,
-                w0: u64::from(c.rect.w),
-                w1: u64::from(c.rect.h),
-                w2: u64::from(idx == focus),
-            });
+            let new_rect = grid.client_rect(c.col, c.row, c.span_w, c.span_h, c.fullscreen);
+            let _ = c.resize_surface(new_rect, idx == focus);
         }
         *dirty = Some(PixelRect { x: 0, y: 0, w: grid.screen_w, h: grid.screen_h });
     };
 
     loop {
-        let Ok(msg) = ipc_recv(compositor::SLOT_EP, CAP_NONE) else {
+        let _ = cap_drop(compositor::SLOT_RECV_TMP);
+        let Ok(msg) = ipc_recv(compositor::SLOT_EP, compositor::SLOT_RECV_TMP) else {
             return -1;
         };
 
         if msg.badge == 0 {
             match msg.label {
+                compositor::LABEL_SET_NOTIFY => {
+                    if msg.cap_transferred {
+                        let _ = cap_drop(compositor::SLOT_INIT_NOTIFY);
+                        let rc = cap_derive(
+                            compositor::SLOT_RECV_TMP,
+                            rights::SEND,
+                            0,
+                            compositor::SLOT_INIT_NOTIFY,
+                        );
+                        has_init_notify = rc == 0;
+                        let _ = ipc_reply(if rc == 0 { compositor::ERR_OK } else { compositor::ERR_INVALID }, 0, 0, 0, CAP_NONE);
+                    } else {
+                        let _ = ipc_reply(compositor::ERR_INVALID, 0, 0, 0, CAP_NONE);
+                    }
+                }
                 compositor::LABEL_REGISTER_CLIENT => {
+                    let has_active_client = clients.iter().any(|c| c.active);
                     let Some(idx) = clients.iter().position(|c| !c.active) else {
-                        let _ = ipc_reply(1, 0, 0, 0, CAP_NONE);
+                        let _ = ipc_reply(compositor::ERR_INVALID, 0, 0, 0, CAP_NONE);
                         continue;
                     };
                     let (col, row, span_w, span_h) = compositor::unpack_rect_u16(msg.w0);
-                    let fullscreen = msg.w1 != 0;
-                    let surf_pages = ((sw as u64) * (sh as u64) * 4).div_ceil(4096);
+                    let fullscreen = false;
+                    let rect = grid.client_rect(col, row, span_w, span_h, fullscreen);
+                    let surf_pages = surface_pages_for(rect.w, rect.h);
                     let generation = next_generation;
                     next_generation = next_generation.saturating_add(1).max(1);
                     let client_badge = compositor::make_client_badge(idx, generation);
 
                     let c = &mut clients[idx];
                     if mem_create(surf_pages, c.surface_slot) != 0 {
-                        let _ = ipc_reply(2, 0, 0, 0, CAP_NONE);
+                        let _ = ipc_reply(compositor::ERR_INVALID, 0, 0, 0, CAP_NONE);
                         continue;
                     }
                     if mem_map(
@@ -297,7 +405,7 @@ fn compositor_main(_arg0: u64) -> i64 {
                     ) != 0
                     {
                         let _ = cap_drop(c.surface_slot);
-                        let _ = ipc_reply(2, 0, 0, 0, CAP_NONE);
+                        let _ = ipc_reply(compositor::ERR_INVALID, 0, 0, 0, CAP_NONE);
                         continue;
                     }
                     unsafe {
@@ -314,7 +422,7 @@ fn compositor_main(_arg0: u64) -> i64 {
                     {
                         let _ = mem_unmap(compositor::SLOT_SELF, c.surface_va);
                         let _ = cap_drop(c.surface_slot);
-                        let _ = ipc_reply(2, 0, 0, 0, CAP_NONE);
+                        let _ = ipc_reply(compositor::ERR_INVALID, 0, 0, 0, CAP_NONE);
                         continue;
                     }
                     let _ = cap_drop(compositor::SLOT_DERIVE_TMP);
@@ -328,7 +436,7 @@ fn compositor_main(_arg0: u64) -> i64 {
                         let _ = cap_drop(c.ep_parent_slot);
                         let _ = mem_unmap(compositor::SLOT_SELF, c.surface_va);
                         let _ = cap_drop(c.surface_slot);
-                        let _ = ipc_reply(2, 0, 0, 0, CAP_NONE);
+                        let _ = ipc_reply(compositor::ERR_INVALID, 0, 0, 0, CAP_NONE);
                         continue;
                     }
 
@@ -336,6 +444,9 @@ fn compositor_main(_arg0: u64) -> i64 {
                     c.generation = generation;
                     c.surface_sent = false;
                     c.surface_pages = surf_pages;
+                    c.surface_w = rect.w;
+                    c.surface_h = rect.h;
+                    c.has_notify = false;
                     c.seen_poll = false;
                     c.last_poll_tick = tick_count;
                     c.col = col;
@@ -343,21 +454,24 @@ fn compositor_main(_arg0: u64) -> i64 {
                     c.span_w = span_w;
                     c.span_h = span_h;
                     c.fullscreen = fullscreen;
-                    c.rect = grid.client_rect(col, row, span_w, span_h, fullscreen);
+                    c.user_activation_pending = false;
+                    c.user_activation_tick = 0;
+                    c.rect = rect;
                     c.q_head = 0;
                     c.q_tail = 0;
                     c.q_len = 0;
-                    if msg.w2 != 0 {
+                    if !has_active_client {
                         focus_idx = idx;
                     }
                     dirty = Some(union_rect(dirty, c.rect));
                     let _ = ipc_reply(
-                        0,
+                        compositor::ERR_OK,
                         client_badge,
                         u64::from(c.rect.w),
                         u64::from(c.rect.h),
                         compositor::SLOT_DERIVE_TMP,
                     );
+                    let _ = cap_drop(compositor::SLOT_DERIVE_TMP);
                 }
                 compositor::LABEL_REMOVE_CLIENT => {
                     let (idx, generation) = compositor::unpack_client_badge(msg.w0);
@@ -376,12 +490,15 @@ fn compositor_main(_arg0: u64) -> i64 {
                             }
                         }
                         dirty = Some(union_rect(dirty, old_r));
+                        if has_init_notify {
+                            let _ = notify_signal(compositor::SLOT_INIT_NOTIFY, notif::DIRTY);
+                        }
                         uprintln!(
                             "[compositor] Removed & revoked client slot={} gen={generation}",
                             idx + 1
                         );
                     }
-                    let _ = ipc_reply(0, 0, 0, 0, CAP_NONE);
+                    let _ = ipc_reply(compositor::ERR_OK, 0, 0, 0, CAP_NONE);
                 }
                 compositor::LABEL_SET_GRID => {
                     let cols = (msg.w0 as u16).max(1);
@@ -392,7 +509,10 @@ fn compositor_main(_arg0: u64) -> i64 {
                         grid.cols, grid.rows, grid.cell_w, grid.cell_h, grid.margin_x, grid.margin_y
                     );
                     relayout(&grid, &mut clients, focus_idx, &mut dirty);
-                    let _ = ipc_reply(0, 0, 0, 0, CAP_NONE);
+                    if has_init_notify {
+                        let _ = notify_signal(compositor::SLOT_INIT_NOTIFY, notif::DIRTY);
+                    }
+                    let _ = ipc_reply(compositor::ERR_OK, 0, 0, 0, CAP_NONE);
                 }
                 compositor::LABEL_TICK => {
                     tick_count += 1;
@@ -429,11 +549,14 @@ fn compositor_main(_arg0: u64) -> i64 {
                                 }
                                 if let Some((i, rect)) = hit {
                                     if focus_idx != i {
+                                        clients[focus_idx].user_activation_pending = false;
                                         clients[focus_idx].push_ev(QueuedEv { kind: compositor::EV_FOCUS, w0: 0, w1: 0, w2: 0 });
                                         focus_idx = i;
                                         clients[focus_idx].push_ev(QueuedEv { kind: compositor::EV_FOCUS, w0: 1, w1: 0, w2: 0 });
                                         dirty = Some(PixelRect { x: 0, y: 0, w: sw, h: sh });
                                     }
+                                    clients[focus_idx].user_activation_pending = true;
+                                    clients[focus_idx].user_activation_tick = tick_count;
                                     clients[focus_idx].push_ev(QueuedEv {
                                         kind: compositor::EV_MOUSE_BTN,
                                         w0: compositor::pack_u32_pair(cur_x - rect.x, cur_y - rect.y),
@@ -445,10 +568,12 @@ fn compositor_main(_arg0: u64) -> i64 {
                             input::KIND_KEY_DOWN => {
                                 let sc = (ev.w0 & 0xFFFF_FFFF) as u32;
                                 let mods = (ev.w0 >> 32) as u32;
-                                if sc == input::KEY_TAB {
+                                // Reserve only Alt+Tab for focus cycling so plain Tab reaches focused apps.
+                                if sc == input::KEY_TAB && (mods & input::MOD_ALT) != 0 {
                                     for step in 1..=MAX_CLIENTS {
                                         let cand = (focus_idx + step) % MAX_CLIENTS;
                                         if clients[cand].active {
+                                            clients[focus_idx].user_activation_pending = false;
                                             clients[focus_idx].push_ev(QueuedEv { kind: compositor::EV_FOCUS, w0: 0, w1: 0, w2: 0 });
                                             focus_idx = cand;
                                             clients[focus_idx].push_ev(QueuedEv { kind: compositor::EV_FOCUS, w0: 1, w1: 0, w2: 0 });
@@ -462,9 +587,21 @@ fn compositor_main(_arg0: u64) -> i64 {
                                     uprintln!("[compositor] Hotkey Ctrl+G -> grid {}x{}", grid.cols, grid.rows);
                                     relayout(&grid, &mut clients, focus_idx, &mut dirty);
                                 } else if sc == input::KEY_F11 && clients[focus_idx].active {
-                                    clients[focus_idx].fullscreen = !clients[focus_idx].fullscreen;
-                                    relayout(&grid, &mut clients, focus_idx, &mut dirty);
+                                    let next_fs = !clients[focus_idx].fullscreen;
+                                    clients[focus_idx].fullscreen = next_fs;
+                                    clients[focus_idx].user_activation_pending = false;
+                                    let r = grid.client_rect(
+                                        clients[focus_idx].col,
+                                        clients[focus_idx].row,
+                                        clients[focus_idx].span_w,
+                                        clients[focus_idx].span_h,
+                                        next_fs,
+                                    );
+                                    let _ = clients[focus_idx].resize_surface(r, true);
+                                    dirty = Some(PixelRect { x: 0, y: 0, w: sw, h: sh });
                                 } else if clients[focus_idx].active {
+                                    clients[focus_idx].user_activation_pending = true;
+                                    clients[focus_idx].user_activation_tick = tick_count;
                                     clients[focus_idx].push_ev(QueuedEv {
                                         kind: compositor::EV_KEY_DOWN,
                                         w0: ev.w0,
@@ -477,8 +614,11 @@ fn compositor_main(_arg0: u64) -> i64 {
                         }
                     }
 
+                    // Only apply poll-inactivity timeout to legacy polling clients that did not
+                    // register a notification capability.
                     for idx in 0..MAX_CLIENTS {
                         if clients[idx].active
+                            && !clients[idx].has_notify
                             && clients[idx].seen_poll
                             && tick_count.saturating_sub(clients[idx].last_poll_tick) > CRASH_TIMEOUT_TICKS
                         {
@@ -509,22 +649,24 @@ fn compositor_main(_arg0: u64) -> i64 {
 
                         for pass in 0..2 {
                             for (idx, c) in clients.iter().enumerate() {
-                                if !c.active {
+                                if !c.active || c.surface_pages == 0 {
                                     continue;
                                 }
                                 if (pass == 0 && c.fullscreen) || (pass == 1 && !c.fullscreen) {
                                     continue;
                                 }
                                 let r = c.rect;
+                                let copy_w = r.w.min(c.surface_w);
+                                let copy_h = r.h.min(c.surface_h);
                                 let src = c.surface_va as *const u32;
                                 let ix0 = r.x.max(dr.x);
                                 let iy0 = r.y.max(dr.y);
-                                let ix1 = (r.x + r.w).min(dr.x + dr.w).min(sw);
-                                let iy1 = (r.y + r.h).min(dr.y + dr.h).min(sh);
+                                let ix1 = (r.x + copy_w).min(dr.x + dr.w).min(sw);
+                                let iy1 = (r.y + copy_h).min(dr.y + dr.h).min(sh);
                                 if ix0 < ix1 && iy0 < iy1 {
                                     for py in iy0..iy1 {
                                         let dst_row = (py as usize) * stride;
-                                        let src_row = ((py - r.y) as usize) * (r.w as usize);
+                                        let src_row = ((py - r.y) as usize) * (c.surface_w as usize);
                                         unsafe {
                                             core::ptr::copy_nonoverlapping(
                                                 src.add(src_row + (ix0 - r.x) as usize),
@@ -552,10 +694,10 @@ fn compositor_main(_arg0: u64) -> i64 {
                             CAP_NONE,
                         );
                     }
-                    let _ = ipc_reply(0, tick_count, 0, 0, CAP_NONE);
+                    let _ = ipc_reply(compositor::ERR_OK, tick_count, 0, 0, CAP_NONE);
                 }
                 _ => {
-                    let _ = ipc_reply(1, 0, 0, 0, CAP_NONE);
+                    let _ = ipc_reply(compositor::ERR_INVALID, 0, 0, 0, CAP_NONE);
                 }
             }
         } else {
@@ -579,6 +721,22 @@ fn compositor_main(_arg0: u64) -> i64 {
                 continue;
             }
             match msg.label {
+                compositor::LABEL_CLIENT_SET_NOTIFY => {
+                    if msg.cap_transferred {
+                        let c = &mut clients[idx];
+                        let _ = cap_drop(c.notify_slot);
+                        let rc = cap_derive(
+                            compositor::SLOT_RECV_TMP,
+                            rights::SEND,
+                            notif::EVENT,
+                            c.notify_slot,
+                        );
+                        c.has_notify = rc == 0;
+                        let _ = ipc_reply(if rc == 0 { compositor::ERR_OK } else { compositor::ERR_INVALID }, 0, 0, 0, CAP_NONE);
+                    } else {
+                        let _ = ipc_reply(compositor::ERR_INVALID, 0, 0, 0, CAP_NONE);
+                    }
+                }
                 compositor::LABEL_CLIENT_POLL => {
                     let c = &mut clients[idx];
                     c.seen_poll = true;
@@ -587,13 +745,14 @@ fn compositor_main(_arg0: u64) -> i64 {
                         c.surface_sent = true;
                         let r = c.rect;
                         let _ = cap_drop(compositor::SLOT_SURF_XFER_TMP);
-                        let rc = cap_derive(
-                            c.surface_slot,
-                            rights::READ | rights::WRITE | rights::MAP | rights::GRANT,
-                            0,
-                            compositor::SLOT_SURF_XFER_TMP,
-                        );
-                        let send = if rc == 0 {
+                        let send = if c.surface_pages > 0
+                            && cap_derive(
+                                c.surface_slot,
+                                rights::READ | rights::WRITE | rights::MAP | rights::GRANT,
+                                0,
+                                compositor::SLOT_SURF_XFER_TMP,
+                            ) == 0
+                        {
                             compositor::SLOT_SURF_XFER_TMP
                         } else {
                             CAP_NONE
@@ -605,6 +764,7 @@ fn compositor_main(_arg0: u64) -> i64 {
                             u64::from(idx == focus_idx),
                             send,
                         );
+                        let _ = cap_drop(compositor::SLOT_SURF_XFER_TMP);
                     } else {
                         let ev = c.pop_ev();
                         let _ = ipc_reply(ev.kind, ev.w0, ev.w1, ev.w2, CAP_NONE);
@@ -623,15 +783,55 @@ fn compositor_main(_arg0: u64) -> i64 {
                         h: lh.min(c.rect.h),
                     };
                     dirty = Some(union_rect(dirty, global));
-                    let _ = ipc_reply(0, 0, 0, 0, CAP_NONE);
+                    if has_init_notify {
+                        let _ = notify_signal(compositor::SLOT_INIT_NOTIFY, notif::DIRTY);
+                    }
+                    let _ = ipc_reply(compositor::ERR_OK, 0, 0, 0, CAP_NONE);
                 }
                 compositor::LABEL_CLIENT_SET_FULLSCREEN => {
-                    clients[idx].fullscreen = msg.w0 != 0;
-                    relayout(&grid, &mut clients, focus_idx, &mut dirty);
-                    let _ = ipc_reply(0, 0, 0, 0, CAP_NONE);
+                    if msg.w0 == 0 {
+                        if clients[idx].fullscreen {
+                            clients[idx].fullscreen = false;
+                            let r = grid.client_rect(
+                                clients[idx].col,
+                                clients[idx].row,
+                                clients[idx].span_w,
+                                clients[idx].span_h,
+                                false,
+                            );
+                            let _ = clients[idx].resize_surface(r, idx == focus_idx);
+                            dirty = Some(PixelRect { x: 0, y: 0, w: sw, h: sh });
+                        }
+                        let _ = ipc_reply(compositor::ERR_OK, 0, 0, 0, CAP_NONE);
+                    } else {
+                        let is_focused = idx == focus_idx;
+                        let fresh_activation = clients[idx].user_activation_pending
+                            && tick_count.saturating_sub(clients[idx].user_activation_tick)
+                                <= USER_ACTIVATION_WINDOW_TICKS;
+                        if !is_focused || !fresh_activation {
+                            uprintln!(
+                                "[compositor] Denied unsolicited fullscreen request from slot={} (focused={is_focused}, user_act={fresh_activation})",
+                                idx + 1
+                            );
+                            let _ = ipc_reply(compositor::ERR_FORBIDDEN, 0, 0, 0, CAP_NONE);
+                        } else {
+                            clients[idx].user_activation_pending = false;
+                            clients[idx].fullscreen = true;
+                            let r = grid.client_rect(
+                                clients[idx].col,
+                                clients[idx].row,
+                                clients[idx].span_w,
+                                clients[idx].span_h,
+                                true,
+                            );
+                            let _ = clients[idx].resize_surface(r, true);
+                            dirty = Some(PixelRect { x: 0, y: 0, w: sw, h: sh });
+                            let _ = ipc_reply(compositor::ERR_OK, 0, 0, 0, CAP_NONE);
+                        }
+                    }
                 }
                 _ => {
-                    let _ = ipc_reply(1, 0, 0, 0, CAP_NONE);
+                    let _ = ipc_reply(compositor::ERR_INVALID, 0, 0, 0, CAP_NONE);
                 }
             }
         }

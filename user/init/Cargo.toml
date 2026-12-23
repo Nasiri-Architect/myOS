@@ -7,6 +7,11 @@ authors.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+p0-tests = ["dep:fslib"]
+demo-scenario = []
+
 [[bin]]
 name = "myos-init"
 path = "src/main.rs"
@@ -14,5 +19,5 @@ test = false
 bench = false
 
 [dependencies]
-fslib = { path = "../../fslib" }
+fslib = { path = "../../fslib", optional = true }
 userlib = { path = "../../userlib" }

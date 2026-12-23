@@ -1,10 +1,11 @@
 // xtask/src/gpt.rs
-//! Pure-Rust dual-partition GPT disk builder:
+//! Pure-Rust triple-partition GPT disk builder:
 //!   Partition 1: FAT32 EFI System Partition (ESP, 38 MiB)
-//!   Partition 2: `cowfs` user-data volume partition (16 MiB)
+//!   Partition 2: `cowfs` user-data volume partition (16 MiB, starts at LBA 79872)
+//!   Partition 3: `pkgstore` read-only `.pkg` package area (4 MiB)
 //! All 446 boot-code bytes at LBA 0..446 remain strictly zero (no BIOS/legacy code).
 
-use myos_abi::COWFS_PART_TYPE_GUID;
+use myos_abi::{COWFS_PART_TYPE_GUID, PKGSTORE_PART_TYPE_GUID};
 
 const SECTOR_SIZE: usize = 512;
 const ALIGN_SECTORS: u64 = 2048; // 1 MiB alignment.
@@ -24,6 +25,9 @@ const ESP_PART_GUID: [u8; 16] = [
 ];
 const DATA_PART_GUID: [u8; 16] = [
     0x21, 0x22, 0x33, 0x44, 0x55, 0x66, 0x47, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xF3,
+];
+const PKGS_PART_GUID: [u8; 16] = [
+    0x31, 0x22, 0x33, 0x44, 0x55, 0x66, 0x47, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xF4,
 ];
 
 fn crc32(data: &[u8]) -> u32 {
@@ -95,16 +99,24 @@ fn build_gpt_header(
     hdr
 }
 
-pub fn wrap_esp_and_cowfs_in_gpt(esp_fat32: &[u8], cowfs_img: &[u8]) -> Result<Vec<u8>, String> {
+pub fn wrap_partitions_in_gpt(
+    esp_fat32: &[u8],
+    cowfs_img: &[u8],
+    pkgstore_img: &[u8],
+) -> Result<Vec<u8>, String> {
     if esp_fat32.is_empty() || !esp_fat32.len().is_multiple_of(SECTOR_SIZE) {
         return Err("ESP image must be non-empty and 512-byte sector aligned".to_string());
     }
     if cowfs_img.is_empty() || !cowfs_img.len().is_multiple_of(4096) {
         return Err("cowfs image must be non-empty and 4096-byte block aligned".to_string());
     }
+    if pkgstore_img.is_empty() || !pkgstore_img.len().is_multiple_of(SECTOR_SIZE) {
+        return Err("pkgstore image must be non-empty and 512-byte sector aligned".to_string());
+    }
 
     let esp_sectors = (esp_fat32.len() / SECTOR_SIZE) as u64;
     let cowfs_sectors = (cowfs_img.len() / SECTOR_SIZE) as u64;
+    let pkgs_sectors = (pkgstore_img.len() / SECTOR_SIZE) as u64;
 
     let first_usable_lba = ALIGN_SECTORS;
     let esp_first_lba = first_usable_lba;
@@ -113,7 +125,10 @@ pub fn wrap_esp_and_cowfs_in_gpt(esp_fat32: &[u8], cowfs_img: &[u8]) -> Result<V
     let data_first_lba = (esp_last_lba + 1).div_ceil(ALIGN_SECTORS) * ALIGN_SECTORS;
     let data_last_lba = data_first_lba + cowfs_sectors - 1;
 
-    let total_sectors = (data_last_lba + 1).div_ceil(ALIGN_SECTORS) * ALIGN_SECTORS + ALIGN_SECTORS;
+    let pkgs_first_lba = (data_last_lba + 1).div_ceil(ALIGN_SECTORS) * ALIGN_SECTORS;
+    let pkgs_last_lba = pkgs_first_lba + pkgs_sectors - 1;
+
+    let total_sectors = (pkgs_last_lba + 1).div_ceil(ALIGN_SECTORS) * ALIGN_SECTORS + ALIGN_SECTORS;
     let backup_header_lba = total_sectors - 1;
     let backup_entries_lba = backup_header_lba - GPT_ENTRIES_SECTORS;
     let last_usable_lba = backup_entries_lba - 1;
@@ -151,6 +166,15 @@ pub fn wrap_esp_and_cowfs_in_gpt(esp_fat32: &[u8], cowfs_img: &[u8]) -> Result<V
         data_last_lba,
         "MyOS Data",
     );
+    write_gpt_entry(
+        &mut entries,
+        2,
+        &PKGSTORE_PART_TYPE_GUID,
+        &PKGS_PART_GUID,
+        pkgs_first_lba,
+        pkgs_last_lba,
+        "MyOS Packages",
+    );
     let entries_crc = crc32(&entries);
 
     let primary_hdr = build_gpt_header(1, backup_header_lba, first_usable_lba, last_usable_lba, 2, entries_crc);
@@ -165,6 +189,9 @@ pub fn wrap_esp_and_cowfs_in_gpt(esp_fat32: &[u8], cowfs_img: &[u8]) -> Result<V
     let data_off = (data_first_lba as usize) * SECTOR_SIZE;
     disk[data_off..data_off + cowfs_img.len()].copy_from_slice(cowfs_img);
 
+    let pkgs_off = (pkgs_first_lba as usize) * SECTOR_SIZE;
+    disk[pkgs_off..pkgs_off + pkgstore_img.len()].copy_from_slice(pkgstore_img);
+
     let b_entries_off = (backup_entries_lba as usize) * SECTOR_SIZE;
     disk[b_entries_off..b_entries_off + entries.len()].copy_from_slice(&entries);
     let b_hdr_off = (backup_header_lba as usize) * SECTOR_SIZE;
@@ -178,14 +205,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gpt_has_two_partitions_and_zero_boot_code() {
-        let esp = vec![0u8; 4096];
-        let data = vec![0u8; 8192];
-        let disk = wrap_esp_and_cowfs_in_gpt(&esp, &data).unwrap();
+    fn gpt_has_three_partitions_preserves_cowfs_lba_and_zero_boot_code() {
+        let esp = vec![0u8; 38 * 1024 * 1024];
+        let data = vec![0u8; 16 * 1024 * 1024];
+        let pkgs = vec![0u8; 4096];
+        let disk = wrap_partitions_in_gpt(&esp, &data, &pkgs).unwrap();
         assert!(disk[..446].iter().all(|&b| b == 0));
         assert_eq!(disk[446 + 4], 0xEE);
         assert_eq!(&disk[512..520], b"EFI PART");
         assert_eq!(&disk[1024..1040], &ESP_TYPE_GUID);
         assert_eq!(&disk[1024 + 128..1024 + 144], &COWFS_PART_TYPE_GUID);
+        assert_eq!(u64::from_le_bytes(disk[1024 + 128 + 32..1024 + 128 + 40].try_into().unwrap()), 79872);
+        assert_eq!(&disk[1024 + 256..1024 + 272], &PKGSTORE_PART_TYPE_GUID);
     }
 }

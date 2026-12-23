@@ -16,6 +16,9 @@ pub fn map_scancode(sc: u8, mods: u32, layout: u64) -> Option<char> {
     if sc == 0x0E {
         return Some('\x08');
     }
+    if sc == 0x0F {
+        return Some('\t');
+    }
     if sc == 0x1C {
         return Some('\n');
     }

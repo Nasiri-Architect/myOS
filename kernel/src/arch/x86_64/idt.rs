@@ -285,8 +285,11 @@ extern "C" fn isr_dispatch(frame: *mut InterruptFrame) {
 
     if (33..=47).contains(&vec) {
         let irq_num = (vec as u32) - u32::from(apic::IRQ_VECTOR_BASE);
-        irq::handle_hardware_irq(irq_num);
+        let woke = irq::handle_hardware_irq(irq_num);
         apic::eoi();
+        if let Some(tid) = woke {
+            task::preempt_if_higher_priority(tid);
+        }
         return;
     }
 

@@ -2,9 +2,11 @@
 #![no_std]
 
 //! Minimal `no_std` user-space syscall wrapper library, runtime entry, and 16-byte-aligned heap.
+//! Architecture-specific `syscall` and counter instructions live behind `src/arch/`.
+
+mod arch;
 
 use core::alloc::{GlobalAlloc, Layout};
-use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
 #[cfg(not(test))]
@@ -13,8 +15,9 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 pub use myos_abi::{
-    CAP_NONE, SysError, blk, compositor, demo, display, fs, input, pack_cap_pair, pci, perm,
-    pkgmgr, portal, rights, syscall as nr, wasm_host,
+    CAP_NONE, FramebufferInfo, PKGSTORE_NAME_LEN, SysError, blk, compositor, demo, display, fs,
+    input, notif, os_ctl, pack_cap_pair, pci, perm, pkgmgr, portal, rights, syscall as nr,
+    wasm_host,
 };
 
 #[derive(Copy, Clone, Debug)]
@@ -206,37 +209,7 @@ unsafe impl GlobalAlloc for UserHeap {
 
 #[inline]
 pub fn raw_syscall(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> SyscallRet {
-    let status: i64;
-    let r0: u64;
-    let r1: u64;
-    let r2: u64;
-    let r3: u64;
-    let r4: u64;
-    let r5: u64;
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") num as i64 => status,
-            inlateout("rdi") a0 => r0,
-            inlateout("rsi") a1 => r1,
-            inlateout("rdx") a2 => r2,
-            inlateout("r10") a3 => r3,
-            inlateout("r8")  a4 => r4,
-            inlateout("r9")  a5 => r5,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-    SyscallRet {
-        status,
-        r0,
-        r1,
-        r2,
-        r3,
-        r4,
-        r5,
-    }
+    arch::target::raw_syscall(num, a0, a1, a2, a3, a4, a5)
 }
 
 pub fn debug_log(msg: &str) {
@@ -297,6 +270,41 @@ pub fn exit(code: i64) -> ! {
 
 pub fn ep_create(dst_slot: u32) -> i64 {
     raw_syscall(nr::EP_CREATE, dst_slot as u64, 0, 0, 0, 0, 0).status
+}
+
+pub fn notify_create(dst_slot: u32) -> i64 {
+    raw_syscall(nr::NOTIFY_CREATE, dst_slot as u64, 0, 0, 0, 0, 0).status
+}
+
+pub fn notify_signal(slot: u32, bits: u64) -> i64 {
+    raw_syscall(nr::NOTIFY_SIGNAL, slot as u64, bits, 0, 0, 0, 0).status
+}
+
+pub fn notify_wait(slot: u32) -> Result<u64, i64> {
+    let r = raw_syscall(nr::NOTIFY_WAIT, slot as u64, 0, 0, 0, 0, 0);
+    if r.status == 0 { Ok(r.r0) } else { Err(r.status) }
+}
+
+pub fn timer_arm(notify_slot: u32, bits: u64, delay_ticks: u64, period_ticks: u64) -> i64 {
+    raw_syscall(
+        nr::TIMER_ARM,
+        notify_slot as u64,
+        bits,
+        delay_ticks,
+        period_ticks,
+        0,
+        0,
+    )
+    .status
+}
+
+pub fn sys_idle_stats() -> Result<(u64, u64, u64), i64> {
+    let r = raw_syscall(nr::SYS_IDLE_STATS, 0, 0, 0, 0, 0, 0);
+    if r.status == 0 {
+        Ok((r.r0, r.r1, r.r2))
+    } else {
+        Err(r.status)
+    }
 }
 
 pub fn mem_create(pages: u64, dst_slot: u32) -> i64 {
@@ -510,8 +518,13 @@ pub fn ipc_reply(label: u64, w0: u64, w1: u64, w2: u64, send_cap: u32) -> i64 {
 }
 
 #[inline]
+pub fn read_monotonic_counter() -> u64 {
+    arch::target::read_monotonic_counter()
+}
+
+#[inline]
 pub fn rdtsc() -> u64 {
-    unsafe { core::arch::x86_64::_rdtsc() }
+    read_monotonic_counter()
 }
 
 #[cfg(not(test))]

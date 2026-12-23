@@ -1,6 +1,7 @@
 // kernel/src/task.rs
 //! Processes, threads (with per-thread FXSAVE/FXRSTOR SSE2 state), priority scheduler,
-//! and capability-controlled remote process termination (`kill_process`).
+//! leaf-locked frame quota accounting, capability-controlled remote process termination,
+//! monotonic tick counter, and RDTSC idle-cycle accounting (P1-10).
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -35,6 +36,36 @@ static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 static NEXT_TID: AtomicU64 = AtomicU64::new(1);
 static NEXT_KSTACK_SLOT: AtomicU64 = AtomicU64::new(0);
 static PREEMPT_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
+static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
+static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
+static IDLE_ENTER_TSC: AtomicU64 = AtomicU64::new(0);
+static IDLE_CYCLES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn read_tsc() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+pub fn current_ticks() -> u64 {
+    TIMER_TICKS.load(Ordering::Relaxed)
+}
+
+pub fn idle_stats() -> (u64, u64, u64) {
+    let ticks = TIMER_TICKS.load(Ordering::Relaxed);
+    let total = read_tsc().saturating_sub(BOOT_TSC.load(Ordering::Relaxed));
+    let idle = IDLE_CYCLES.load(Ordering::Relaxed);
+    (ticks, idle, total)
+}
+
+#[derive(Copy, Clone)]
+struct ProcessQuota {
+    limit: usize,
+    used: usize,
+}
+
+// Leaf lock: never acquires SCHED or CAP_REGISTRY, so MemoryObject::drop can safely
+// uncharge the creator's quota from any context (including revoke_cap and reap_dead).
+static FRAME_QUOTAS: SpinLock<Option<BTreeMap<Pid, ProcessQuota>>> = SpinLock::new(None);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ThreadState {
@@ -44,6 +75,7 @@ pub enum ThreadState {
     BlockedRecv,
     BlockedReply,
     BlockedIrq,
+    BlockedNotify,
     Dead,
 }
 
@@ -59,24 +91,10 @@ pub struct Process {
     pub cspace: CSpace,
     pub mappings: Vec<UserMapping>,
     pub private_frames: Vec<u64>,
-    pub frame_quota: usize,
-    pub frames_used: usize,
     pub thread_count: usize,
 }
 
 impl Process {
-    pub fn charge_frames(&mut self, count: usize) -> Result<(), SysError> {
-        if self.frames_used.saturating_add(count) > self.frame_quota {
-            return Err(SysError::QuotaExceeded);
-        }
-        self.frames_used += count;
-        Ok(())
-    }
-
-    pub fn uncharge_frames(&mut self, count: usize) {
-        self.frames_used = self.frames_used.saturating_sub(count);
-    }
-
     pub fn release_private_frames(&mut self) {
         for phys in self.private_frames.drain(..) {
             frame::free_frame(phys);
@@ -194,6 +212,9 @@ impl Scheduler {
                     for (_, c) in drained_caps {
                         cap::unregister_node(c.node_id);
                     }
+                    if let Some(quotas) = FRAME_QUOTAS.lock().as_mut() {
+                        quotas.remove(&pid);
+                    }
                 }
             }
         }
@@ -235,6 +256,7 @@ extern "C" fn idle_thread_entry() -> ! {
 }
 
 pub fn init() {
+    *FRAME_QUOTAS.lock() = Some(BTreeMap::new());
     let mut sched = Scheduler::new();
     let (frames, top, rsp) =
         alloc_kernel_stack(idle_thread_entry).expect("OOM creating idle kernel stack");
@@ -270,6 +292,11 @@ pub fn init() {
 }
 
 pub fn start_scheduling() -> ! {
+    let now = read_tsc();
+    BOOT_TSC.store(now, Ordering::Relaxed);
+    IDLE_ENTER_TSC.store(now, Ordering::Relaxed);
+    IDLE_CYCLES.store(0, Ordering::Relaxed);
+
     let (next_rsp, next_top, next_tid, next_cr3, next_fx) = {
         let mut guard = SCHED.lock();
         let sched = guard.as_mut().unwrap();
@@ -332,8 +359,6 @@ pub fn create_user_process(elf_bytes: &[u8], frame_quota: usize) -> Result<(Pid,
         cspace: CSpace::new(),
         mappings: Vec::new(),
         private_frames: all_frames,
-        frame_quota,
-        frames_used: 0,
         thread_count: 0,
     });
 
@@ -342,6 +367,15 @@ pub fn create_user_process(elf_bytes: &[u8], frame_quota: usize) -> Result<(Pid,
     let _ = proc_obj.cspace.insert(0, self_cap);
     cap::register_node(self_node, None, pid, 0);
 
+    if let Some(quotas) = FRAME_QUOTAS.lock().as_mut() {
+        quotas.insert(
+            pid,
+            ProcessQuota {
+                limit: frame_quota,
+                used: 0,
+            },
+        );
+    }
     SCHED
         .lock()
         .as_mut()
@@ -509,19 +543,25 @@ pub fn revoke_cap(pid: Pid, slot: u32) -> Result<(), SysError> {
         c.node_id
     };
     let descendants = cap::pop_descendants(root_node);
-    let mut guard = SCHED.lock();
-    if let Some(sched) = guard.as_mut() {
-        for (node_id, owner_pid, child_slot) in descendants {
-            if let Some(p) = sched.processes.get_mut(&owner_pid) {
-                if let Some(existing) = p.cspace.get(child_slot) {
-                    if existing.node_id == node_id {
-                        let _ = p.cspace.take(child_slot);
+    let mut dropped_caps = Vec::with_capacity(descendants.len());
+    {
+        let mut guard = SCHED.lock();
+        if let Some(sched) = guard.as_mut() {
+            for (node_id, owner_pid, child_slot) in descendants {
+                if let Some(p) = sched.processes.get_mut(&owner_pid) {
+                    if let Some(existing) = p.cspace.get(child_slot) {
+                        if existing.node_id == node_id {
+                            if let Some(taken) = p.cspace.take(child_slot) {
+                                dropped_caps.push(taken);
+                            }
+                        }
                     }
+                    unmap_by_cap_node_locked(p, node_id);
                 }
-                unmap_by_cap_node_locked(p, node_id);
             }
         }
     }
+    drop(dropped_caps);
     Ok(())
 }
 
@@ -540,19 +580,21 @@ fn unmap_by_cap_node_locked(proc_obj: &mut Process, cap_node_id: u64) {
 }
 
 pub fn charge_process_frames(pid: Pid, pages: usize) -> Result<(), SysError> {
-    SCHED
-        .lock()
-        .as_mut()
-        .ok_or(SysError::InvalidState)?
-        .processes
-        .get_mut(&pid)
-        .ok_or(SysError::NotFound)?
-        .charge_frames(pages)
+    let mut guard = FRAME_QUOTAS.lock();
+    let quotas = guard.as_mut().ok_or(SysError::InvalidState)?;
+    let q = quotas.get_mut(&pid).ok_or(SysError::NotFound)?;
+    if q.used.saturating_add(pages) > q.limit {
+        return Err(SysError::QuotaExceeded);
+    }
+    q.used += pages;
+    Ok(())
 }
 
 pub fn uncharge_process_frames(pid: Pid, pages: usize) {
-    if let Some(p) = SCHED.lock().as_mut().and_then(|s| s.processes.get_mut(&pid)) {
-        p.uncharge_frames(pages);
+    if let Some(quotas) = FRAME_QUOTAS.lock().as_mut() {
+        if let Some(q) = quotas.get_mut(&pid) {
+            q.used = q.used.saturating_sub(pages);
+        }
     }
 }
 
@@ -769,6 +811,27 @@ pub fn wake_thread(tid: Tid) {
     }
 }
 
+/// Immediately preempts the current thread if `tid` has strictly higher priority
+/// (lower numeric value) or if the CPU is currently running the idle thread.
+pub fn preempt_if_higher_priority(tid: Tid) {
+    let should_preempt = {
+        let guard = SCHED.lock();
+        let Some(sched) = guard.as_ref() else {
+            return;
+        };
+        let Some(target) = sched.threads.get(&tid) else {
+            return;
+        };
+        let Some(cur) = sched.threads.get(&sched.current_tid) else {
+            return;
+        };
+        target.state == ThreadState::Ready && (cur.is_idle || target.priority < cur.priority)
+    };
+    if should_preempt {
+        reschedule(Some(ThreadState::Ready), Some(tid), false);
+    }
+}
+
 fn reschedule(new_state_for_current: Option<ThreadState>, preferred: Option<Tid>, from_timer: bool) {
     let switch_plan = {
         let mut guard = SCHED.lock();
@@ -797,6 +860,15 @@ fn reschedule(new_state_for_current: Option<ThreadState>, preferred: Option<Tid>
                 t.time_slice = DEFAULT_TIME_SLICE;
             }
             return;
+        }
+
+        let now = read_tsc();
+        if cur == sched.idle_tid {
+            let enter = IDLE_ENTER_TSC.load(Ordering::Relaxed);
+            IDLE_CYCLES.fetch_add(now.saturating_sub(enter), Ordering::Relaxed);
+        }
+        if next == sched.idle_tid {
+            IDLE_ENTER_TSC.store(now, Ordering::Relaxed);
         }
 
         let (cur_rsp_ptr, cur_fx_ptr): (*mut u64, *mut context::FxState) = {
@@ -861,11 +933,18 @@ pub fn block_current_irq() {
     reschedule(Some(ThreadState::BlockedIrq), None, false);
 }
 
+pub fn block_current_notify() {
+    reschedule(Some(ThreadState::BlockedNotify), None, false);
+}
+
 pub fn block_and_switch_to(state: ThreadState, preferred: Option<Tid>) {
     reschedule(Some(state), preferred, false);
 }
 
 pub fn on_timer_tick(_ticks: u64) {
+    let now_tick = TIMER_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::notify::on_timer_tick(now_tick);
+
     let should_preempt = {
         let mut guard = SCHED.lock();
         let Some(sched) = guard.as_mut() else {

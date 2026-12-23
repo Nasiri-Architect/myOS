@@ -47,10 +47,10 @@ pub fn allocate_msi_irq() -> Option<(u32, u8, u32)> {
     Some((irq_num, vector, msi_addr_lo))
 }
 
-pub fn handle_hardware_irq(irq_num: u32) {
+pub fn handle_hardware_irq(irq_num: u32) -> Option<Tid> {
     let idx = irq_num as usize;
     if idx >= MAX_IRQS {
-        return;
+        return None;
     }
     let wake_tid = {
         let mut table = IRQS.lock();
@@ -68,6 +68,7 @@ pub fn handle_hardware_irq(irq_num: u32) {
     if let Some(tid) = wake_tid {
         task::wake_thread(tid);
     }
+    wake_tid
 }
 
 pub fn wait_irq(irq_num: u32) -> Result<(), ()> {
