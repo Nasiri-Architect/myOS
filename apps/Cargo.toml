@@ -1,0 +1,14 @@
+# apps/Cargo.toml
+[workspace]
+resolver = "3"
+members = [
+    "music-mock",
+    "text-editor",
+    "rogue-app",
+]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

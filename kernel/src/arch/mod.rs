@@ -1,9 +1,5 @@
 // kernel/src/arch/mod.rs
 //! Architecture HAL seam for the kernel.
-//!
-//! All CPU-specific primitives (GDT/TSS/IDT, paging, LAPIC/IOAPIC, syscall entry,
-//! context switch, timekeeping) sit behind this seam so AArch64 can be added without
-//! rewriting core microkernel code.
 
 use core::fmt;
 
@@ -46,7 +42,6 @@ pub trait Architecture {
     fn init_early();
     fn irq_disable_save() -> bool;
     fn irq_restore(enabled: bool);
-    fn read_timestamp() -> u64;
     fn panic_serial() -> Self::Console;
     fn panic_serial_write(msg: &str);
     fn halt_forever() -> !;

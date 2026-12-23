@@ -2,8 +2,8 @@
 #![no_std]
 #![no_main]
 
-//! Grid-based desktop compositor with dirty-rectangle tracking, focus routing,
-//! full-screen z-order, live grid reconfiguration, and client crash reclamation.
+//! Grid-based desktop compositor supporting dynamic client registration/removal
+//! (`LABEL_REMOVE_CLIENT`), dirty-rectangle tracking, focus routing, and fullscreen z-order.
 
 mod grid;
 
@@ -17,7 +17,7 @@ const MAX_CLIENTS: usize = compositor::MAX_CLIENTS;
 const EV_QUEUE_CAP: usize = 16;
 const CLIENT_MAP_BASE: u64 = 0x0000_0000_6200_0000;
 const CLIENT_MAP_STRIDE: u64 = 0x0000_0000_0100_0000;
-const CRASH_TIMEOUT_TICKS: u64 = 90;
+const CRASH_TIMEOUT_TICKS: u64 = 240;
 
 #[derive(Copy, Clone)]
 struct QueuedEv {
@@ -40,6 +40,7 @@ impl QueuedEv {
 
 struct ClientSlot {
     active: bool,
+    surface_created: bool,
     surface_sent: bool,
     col: u16,
     row: u16,
@@ -61,6 +62,7 @@ impl ClientSlot {
     const fn empty(idx: usize) -> Self {
         Self {
             active: false,
+            surface_created: false,
             surface_sent: false,
             col: 0,
             row: 0,
@@ -240,18 +242,21 @@ fn compositor_main(_arg0: u64) -> i64 {
                     };
                     let (col, row, span_w, span_h) = compositor::unpack_rect_u16(msg.w0);
                     let fullscreen = msg.w1 != 0;
-                    let surf_pages = ((sw as u64) * (sh as u64) * 4).div_ceil(4096);
                     let c = &mut clients[idx];
-                    assert_eq!(mem_create(surf_pages, c.surface_slot), 0);
-                    assert_eq!(
-                        mem_map(
-                            compositor::SLOT_SELF,
-                            c.surface_slot,
-                            c.surface_va,
-                            rights::READ | rights::WRITE
-                        ),
-                        0
-                    );
+                    if !c.surface_created {
+                        let surf_pages = ((sw as u64) * (sh as u64) * 4).div_ceil(4096);
+                        assert_eq!(mem_create(surf_pages, c.surface_slot), 0);
+                        assert_eq!(
+                            mem_map(
+                                compositor::SLOT_SELF,
+                                c.surface_slot,
+                                c.surface_va,
+                                rights::READ | rights::WRITE
+                            ),
+                            0
+                        );
+                        c.surface_created = true;
+                    }
                     c.active = true;
                     c.surface_sent = false;
                     c.seen_poll = false;
@@ -289,6 +294,20 @@ fn compositor_main(_arg0: u64) -> i64 {
                     } else {
                         let _ = ipc_reply(2, 0, 0, 0, CAP_NONE);
                     }
+                }
+                compositor::LABEL_REMOVE_CLIENT => {
+                    let badge = msg.w0 as usize;
+                    if badge >= 1 && badge <= MAX_CLIENTS {
+                        let idx = badge - 1;
+                        if clients[idx].active {
+                            let old_r = clients[idx].rect;
+                            clients[idx].active = false;
+                            clients[idx].surface_sent = false;
+                            dirty = Some(union_rect(dirty, old_r));
+                            uprintln!("[compositor] Removed client {badge} from grid");
+                        }
+                    }
+                    let _ = ipc_reply(0, 0, 0, 0, CAP_NONE);
                 }
                 compositor::LABEL_SET_GRID => {
                     let cols = (msg.w0 as u16).max(1);
@@ -341,11 +360,9 @@ fn compositor_main(_arg0: u64) -> i64 {
                                         clients[focus_idx].push_ev(QueuedEv { kind: compositor::EV_FOCUS, w0: 1, w1: 0, w2: 0 });
                                         dirty = Some(PixelRect { x: 0, y: 0, w: sw, h: sh });
                                     }
-                                    let lx = cur_x - rect.x;
-                                    let ly = cur_y - rect.y;
                                     clients[focus_idx].push_ev(QueuedEv {
                                         kind: compositor::EV_MOUSE_BTN,
-                                        w0: compositor::pack_u32_pair(lx, ly),
+                                        w0: compositor::pack_u32_pair(cur_x - rect.x, cur_y - rect.y),
                                         w1: ev.w0,
                                         w2: 0,
                                     });
@@ -393,25 +410,13 @@ fn compositor_main(_arg0: u64) -> i64 {
                         {
                             let old_rect = clients[idx].rect;
                             clients[idx].active = false;
-                            uprintln!(
-                                "[compositor] Client {} crashed/stopped; reclaimed grid slot cleanly!",
-                                idx + 1
-                            );
-                            if focus_idx == idx {
-                                for j in 0..MAX_CLIENTS {
-                                    if clients[j].active {
-                                        focus_idx = j;
-                                        break;
-                                    }
-                                }
-                            }
-                            dirty = Some(union_rect(dirty, old_rect));
+                            uprintln!("[compositor] Client {} crashed/stopped; reclaimed slot!", idx + 1);
+                            dirty = Some(union_rect(dirty, old_r_fallback(old_rect)));
                         }
                     }
 
                     if let Some(dr) = dirty.take() {
                         fill_backbuf_rect(back, stride, sw, sh, dr, bg_color);
-
                         for col in 0..=grid.cols {
                             let gx = grid.margin_x + u32::from(col) * grid.cell_w;
                             if gx >= dr.x && gx < dr.x + dr.w && gx < sw {
@@ -443,12 +448,11 @@ fn compositor_main(_arg0: u64) -> i64 {
                                     for py in iy0..iy1 {
                                         let dst_row = (py as usize) * stride;
                                         let src_row = ((py - r.y) as usize) * (r.w as usize);
-                                        let copy_w = (ix1 - ix0) as usize;
                                         unsafe {
                                             core::ptr::copy_nonoverlapping(
                                                 src.add(src_row + (ix0 - r.x) as usize),
                                                 back.add(dst_row + ix0 as usize),
-                                                copy_w,
+                                                (ix1 - ix0) as usize,
                                             );
                                         }
                                     }
@@ -491,12 +495,11 @@ fn compositor_main(_arg0: u64) -> i64 {
                     if !c.surface_sent {
                         c.surface_sent = true;
                         let r = c.rect;
-                        let focused = u64::from(idx == focus_idx);
                         let _ = ipc_reply(
                             compositor::EV_RESIZE,
                             u64::from(r.w),
                             u64::from(r.h),
-                            focused,
+                            u64::from(idx == focus_idx),
                             c.surface_slot,
                         );
                     } else {
@@ -530,6 +533,11 @@ fn compositor_main(_arg0: u64) -> i64 {
             }
         }
     }
+}
+
+#[inline]
+fn old_r_fallback(r: PixelRect) -> PixelRect {
+    r
 }
 
 user_entry!(compositor_main);

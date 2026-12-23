@@ -1,0 +1,18 @@
+# user/portal/Cargo.toml
+[package]
+name = "myos-portal"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "myos-portal"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+myos-abi = { path = "../../abi" }
+userlib = { path = "../../userlib" }

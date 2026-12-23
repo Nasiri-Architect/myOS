@@ -1,0 +1,19 @@
+# user/os-panel/Cargo.toml
+[package]
+name = "myos-os-panel"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "myos-os-panel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+myos-abi = { path = "../../abi" }
+text-engine = { path = "../../text-engine" }
+userlib = { path = "../../userlib" }

@@ -15,22 +15,19 @@ use super::{Architecture, SerialPort};
 
 pub struct Arch;
 
-/// Enables hardware FPU/SSE2 for Ring-3 SIMD blitting and float math without forcing
-/// SSE codegen inside the kernel itself.
 pub fn enable_fpu_sse() {
     let mut cr0: u64;
     let mut cr4: u64;
-    // SAFETY: Executed once in Ring 0 on x86_64 (SSE2 is mandatory on the architecture).
     unsafe {
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
-        cr0 &= !(1 << 2); // Clear EM (emulation).
-        cr0 &= !(1 << 3); // Clear TS (task switched).
-        cr0 |= 1 << 1;    // Set MP (monitor coprocessor).
+        cr0 &= !(1 << 2);
+        cr0 &= !(1 << 3);
+        cr0 |= 1 << 1;
         asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack, preserves_flags));
 
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        cr4 |= 1 << 9;    // Set OSFXSR.
-        cr4 |= 1 << 10;   // Set OSXMMEXCPT.
+        cr4 |= 1 << 9;
+        cr4 |= 1 << 10;
         asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
     }
 }
@@ -38,7 +35,6 @@ pub fn enable_fpu_sse() {
 #[inline]
 pub fn port_read_u8(port: u16) -> u8 {
     let val: u8;
-    // SAFETY: Syscall dispatcher validates caller holds an `IoPort` capability for `port`.
     unsafe {
         asm!(
             "in al, dx",
@@ -52,7 +48,6 @@ pub fn port_read_u8(port: u16) -> u8 {
 
 #[inline]
 pub fn port_write_u8(port: u16, val: u8) {
-    // SAFETY: Syscall dispatcher validates caller holds an `IoPort` capability for `port`.
     unsafe {
         asm!(
             "out dx, al",
@@ -97,11 +92,6 @@ impl Architecture for Arch {
                 asm!("sti", options(nomem, nostack));
             }
         }
-    }
-
-    #[inline]
-    fn read_timestamp() -> u64 {
-        unsafe { core::arch::x86_64::_rdtsc() }
     }
 
     fn panic_serial() -> Self::Console {

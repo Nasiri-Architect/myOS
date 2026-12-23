@@ -1,5 +1,5 @@
 // kernel/src/framebuffer.rs
-//! Minimal linear framebuffer renderer supporting 32-bpp RGB and BGR GOP formats.
+//! Minimal linear framebuffer renderer used exclusively for kernel panic output.
 
 use core::fmt;
 use core::ptr;
@@ -69,23 +69,11 @@ impl Framebuffer {
     }
 
     #[inline]
-    pub const fn stride(&self) -> u32 {
-        self.stride
-    }
-
-    #[inline]
-    pub const fn format(&self) -> PixelFormat {
-        self.format
-    }
-
-    #[inline]
     fn encode_pixel(&self, color: Color) -> u32 {
         match self.format {
-            // GOP PixelRedGreenBlueReserved8BitPerColor: R in byte 0, G in byte 1, B in byte 2.
             PixelFormat::Rgb => {
                 u32::from(color.r) | (u32::from(color.g) << 8) | (u32::from(color.b) << 16)
             }
-            // GOP PixelBlueGreenRedReserved8BitPerColor: B in byte 0, G in byte 1, R in byte 2.
             PixelFormat::Bgr => {
                 u32::from(color.b) | (u32::from(color.g) << 8) | (u32::from(color.r) << 16)
             }
@@ -98,14 +86,10 @@ impl Framebuffer {
         if x >= self.width || y >= self.height {
             return;
         }
-        let pixel_index = (y as usize) * (self.stride as usize) + (x as usize);
-        let byte_offset = pixel_index * 4;
+        let byte_offset = ((y as usize) * (self.stride as usize) + (x as usize)) * 4;
         if byte_offset + 4 > self.size {
             return;
         }
-        // SAFETY: `byte_offset + 4 <= self.size`, `self.base` points to the mapped
-        // linear framebuffer, and `write_volatile` prevents the compiler from eliding
-        // memory-mapped VRAM writes.
         unsafe {
             ptr::write_volatile(self.base.add(byte_offset) as *mut u32, encoded);
         }
@@ -120,21 +104,9 @@ impl Framebuffer {
                 if byte_offset + 4 > self.size {
                     return;
                 }
-                // SAFETY: Bounds verified above; framebuffer is mapped RW write-through.
                 unsafe {
                     ptr::write_volatile(self.base.add(byte_offset) as *mut u32, encoded);
                 }
-            }
-        }
-    }
-
-    pub fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: Color) {
-        let encoded = self.encode_pixel(color);
-        let x_end = x.saturating_add(w).min(self.width);
-        let y_end = y.saturating_add(h).min(self.height);
-        for py in y..y_end {
-            for px in x..x_end {
-                self.write_pixel_raw(px, py, encoded);
             }
         }
     }
@@ -161,19 +133,6 @@ impl Framebuffer {
                     }
                 }
             }
-        }
-    }
-
-    pub fn draw_str(&mut self, x: u32, y: u32, text: &str, fg: Color, bg: Color, scale: u32) {
-        let scale = scale.max(1);
-        let advance = font::GLYPH_WIDTH * scale;
-        let mut cursor_x = x;
-        for ch in text.chars() {
-            if cursor_x.saturating_add(advance) > self.width {
-                break;
-            }
-            self.draw_glyph(cursor_x, y, ch, fg, bg, scale);
-            cursor_x = cursor_x.saturating_add(advance);
         }
     }
 }
@@ -206,22 +165,6 @@ impl<'a> ScreenConsole<'a> {
             bg,
             scale: scale.max(1),
         }
-    }
-
-    pub fn fb_width(&self) -> u32 {
-        self.fb.width()
-    }
-
-    pub fn fb_height(&self) -> u32 {
-        self.fb.height()
-    }
-
-    pub fn fb_stride(&self) -> u32 {
-        self.fb.stride()
-    }
-
-    pub fn fb_format(&self) -> PixelFormat {
-        self.fb.format()
     }
 
     fn newline(&mut self) {

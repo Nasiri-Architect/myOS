@@ -37,7 +37,13 @@ dependencies = [
 
 [[package]]
 name = "cowfs-core"
-version = "0.4.0"
+version = "0.5.0"
+
+[[package]]
+name = "ed25519-compact"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9547879431a90e352a35863a54416d92898a787b9af09e6ae2e09a96bd78be80"
 
 [[package]]
 name = "equivalent"
@@ -63,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "fslib"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "myos-abi",
  "userlib",
@@ -94,11 +100,11 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "myos-abi"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "myos-boot"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "myos-abi",
  "uefi",
@@ -106,14 +112,14 @@ dependencies = [
 
 [[package]]
 name = "myos-client"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "userlib",
 ]
 
 [[package]]
 name = "myos-compositor"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "myos-abi",
  "userlib",
@@ -121,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "myos-cowfs"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cowfs-core",
  "myos-abi",
@@ -130,28 +136,28 @@ dependencies = [
 
 [[package]]
 name = "myos-crasher"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "userlib",
 ]
 
 [[package]]
 name = "myos-demo-color"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "userlib",
 ]
 
 [[package]]
 name = "myos-demo-crash"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "userlib",
 ]
 
 [[package]]
 name = "myos-demo-text"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "text-engine",
  "userlib",
@@ -159,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "myos-display"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "myos-abi",
  "userlib",
@@ -167,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "myos-fs-test"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fslib",
  "userlib",
@@ -175,14 +181,14 @@ dependencies = [
 
 [[package]]
 name = "myos-init"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "userlib",
 ]
 
 [[package]]
 name = "myos-input"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "myos-abi",
  "userlib",
@@ -191,39 +197,84 @@ dependencies = [
 
 [[package]]
 name = "myos-kernel"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "myos-abi",
 ]
 
 [[package]]
+name = "myos-os-panel"
+version = "0.5.0"
+dependencies = [
+ "myos-abi",
+ "text-engine",
+ "userlib",
+]
+
+[[package]]
 name = "myos-pci-bus"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "userlib",
  "virtio",
 ]
 
 [[package]]
+name = "myos-pkgmgr"
+version = "0.5.0"
+dependencies = [
+ "fslib",
+ "myos-abi",
+ "pkg-format",
+ "userlib",
+]
+
+[[package]]
+name = "myos-portal"
+version = "0.5.0"
+dependencies = [
+ "myos-abi",
+ "userlib",
+]
+
+[[package]]
 name = "myos-rogue"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "userlib",
 ]
 
 [[package]]
 name = "myos-server"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "userlib",
 ]
 
 [[package]]
 name = "myos-virtio-blk"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "userlib",
  "virtio",
+]
+
+[[package]]
+name = "myos-wasm-host"
+version = "0.5.0"
+dependencies = [
+ "myos-abi",
+ "pkg-format",
+ "text-engine",
+ "userlib",
+ "wasmi",
+]
+
+[[package]]
+name = "pkg-format"
+version = "0.5.0"
+dependencies = [
+ "ed25519-compact",
 ]
 
 [[package]]
@@ -289,6 +340,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
+name = "spin"
+version = "0.9.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
+
+[[package]]
 name = "syn"
 version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -301,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "text-engine"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fontdue",
  "rustybuzz",
@@ -406,19 +463,66 @@ checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
 
 [[package]]
 name = "userlib"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "myos-abi",
 ]
 
 [[package]]
 name = "virtio"
-version = "0.4.0"
+version = "0.5.0"
+
+[[package]]
+name = "wasmi"
+version = "2.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3f534336d3e3b8dbb46536709482591cfecfc1efa060424242c2a7b0ad1a5ce"
+dependencies = [
+ "spin",
+ "wasmi_collections",
+ "wasmi_core",
+ "wasmi_ir",
+ "wasmparser",
+]
+
+[[package]]
+name = "wasmi_collections"
+version = "2.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b07dc3cdaeec8e0502b5fb00e92dbf1db10ee8c5324972b7045e68f896289f3"
+
+[[package]]
+name = "wasmi_core"
+version = "2.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "330754f7444461731da70bfb6f675be079745f1489effa33050907dda71a0a4e"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "wasmi_ir"
+version = "2.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1087dd09108e51ea829e584f80443c1c424b811898eda4a832c660294051a3b0"
+dependencies = [
+ "wasmi_core",
+]
+
+[[package]]
+name = "wasmparser"
+version = "0.228.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4abf1132c1fdf747d56bbc1bb52152400c70f336870f968b85e89ea422198ae3"
+dependencies = [
+ "bitflags",
+]
 
 [[package]]
 name = "xtask"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cowfs-core",
  "myos-abi",
+ "pkg-format",
 ]

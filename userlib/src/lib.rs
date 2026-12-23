@@ -13,8 +13,8 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 pub use myos_abi::{
-    CAP_NONE, SysError, blk, compositor, demo, display, fs, input, pack_cap_pair, pci, rights,
-    syscall as nr,
+    CAP_NONE, SysError, blk, compositor, demo, display, fs, input, pack_cap_pair, pci, perm,
+    pkgmgr, portal, rights, syscall as nr, wasm_host,
 };
 
 #[derive(Copy, Clone, Debug)]

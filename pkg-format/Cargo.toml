@@ -1,0 +1,12 @@
+# pkg-format/Cargo.toml
+[package]
+name = "pkg-format"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Zero transitive dependencies; formally-verified Curve25519 field arithmetic; pure no_std.
+ed25519-compact = { version = "=2.6.1", default-features = false, features = ["opt_size"] }

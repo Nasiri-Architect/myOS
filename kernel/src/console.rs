@@ -12,21 +12,13 @@ use crate::framebuffer::Framebuffer;
 use crate::sync::SpinLock;
 
 struct PanicFbCell(UnsafeCell<Option<FramebufferInfo>>);
-
-// SAFETY: `PANIC_FB` is written once during single-core boot before `PANIC_FB_READY`
-// is released, and only read inside the halting panic handler afterwards.
+// SAFETY: Written once during early boot before `PANIC_FB_READY` becomes true.
 unsafe impl Sync for PanicFbCell {}
 
 static PANIC_FB: PanicFbCell = PanicFbCell(UnsafeCell::new(None));
 static PANIC_FB_READY: AtomicBool = AtomicBool::new(false);
 static SERIAL_LOCK: SpinLock<()> = SpinLock::new(());
 
-pub fn serial() -> Com1 {
-    Com1
-}
-
-/// Executes `f` with serialized, interrupt-safe access to COM1 so concurrent threads
-/// and timer interrupts never interleave log lines.
 pub fn with_serial<F: FnOnce(&mut Com1)>(f: F) {
     let _guard = SERIAL_LOCK.lock();
     let mut port = Com1;
@@ -50,7 +42,6 @@ macro_rules! kprintln {
 }
 
 pub fn register_framebuffer(info: &FramebufferInfo) {
-    // SAFETY: Called once during single-core boot before `PANIC_FB_READY` becomes true.
     unsafe {
         *PANIC_FB.0.get() = Some(*info);
     }
@@ -61,7 +52,6 @@ pub fn panic_framebuffer() -> Option<Framebuffer> {
     if !PANIC_FB_READY.load(Ordering::Acquire) {
         return None;
     }
-    // SAFETY: Panic handler never returns and `PANIC_FB` is immutable once ready.
     let info = unsafe { (*PANIC_FB.0.get())? };
     Framebuffer::from_info(&info)
 }

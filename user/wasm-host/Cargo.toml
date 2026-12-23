@@ -1,0 +1,22 @@
+# user/wasm-host/Cargo.toml
+[package]
+name = "myos-wasm-host"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "myos-wasm-host"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+myos-abi = { path = "../../abi" }
+pkg-format = { path = "../../pkg-format" }
+text-engine = { path = "../../text-engine" }
+userlib = { path = "../../userlib" }
+# `wasmi` 2.0.6 pure no_std+alloc interpreter with bytecode validation and fuel metering.
+wasmi = { version = "=2.0.6", default-features = false, features = ["validate", "prefer-btree-collections", "portable-dispatch"] }

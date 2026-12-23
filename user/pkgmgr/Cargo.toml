@@ -1,0 +1,20 @@
+# user/pkgmgr/Cargo.toml
+[package]
+name = "myos-pkgmgr"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "myos-pkgmgr"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+fslib = { path = "../../fslib" }
+myos-abi = { path = "../../abi" }
+pkg-format = { path = "../../pkg-format" }
+userlib = { path = "../../userlib" }

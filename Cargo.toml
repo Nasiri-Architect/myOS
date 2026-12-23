@@ -7,6 +7,7 @@ members = [
     "kernel",
     "virtio",
     "cowfs-core",
+    "pkg-format",
     "userlib",
     "fslib",
     "text-engine",
@@ -17,6 +18,10 @@ members = [
     "user/display",
     "user/input",
     "user/compositor",
+    "user/portal",
+    "user/wasm-host",
+    "user/pkgmgr",
+    "user/os-panel",
     "user/demo-color",
     "user/demo-text",
     "user/demo-crash",
@@ -30,12 +35,13 @@ members = [
 default-members = [
     "abi",
     "cowfs-core",
+    "pkg-format",
     "text-engine",
     "xtask",
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 authors = ["MyOS Contributors"]
 license = "Apache-2.0"

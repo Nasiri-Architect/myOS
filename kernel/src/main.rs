@@ -48,52 +48,59 @@ fn panic(info: &PanicInfo<'_>) -> ! {
 }
 
 fn fb_info_bytes(fb: &FramebufferInfo) -> [u8; core::mem::size_of::<FramebufferInfo>()] {
-    // SAFETY: `FramebufferInfo` is `#[repr(C)]` plain data with zero padding.
     unsafe { core::mem::transmute_copy(fb) }
 }
 
+fn insert_mod(init_pid: task::Pid, archive: &initramfs::Initramfs<'_>, name: &str, slot: u32) {
+    let bytes = archive
+        .find(name)
+        .unwrap_or_else(|| panic!("Missing initramfs entry: {name}"));
+    let mem = MemoryObject::from_bytes(bytes).expect("OOM copying initramfs entry");
+    let cap = Capability::new_root(
+        KernelObject::Memory(mem),
+        rights::READ | rights::MAP | rights::GRANT | rights::DERIVE | rights::REVOKE,
+    );
+    task::insert_cap(init_pid, slot, cap).expect("Failed inserting initramfs cap into init");
+}
+
 fn bootstrap_init_process(info: &BootInfo, mcfg: Option<acpi::McfgInfo>) {
-    // SAFETY: Bootloader mapped `[initramfs_phys, initramfs_phys + initramfs_size)` in HHDM.
     let archive =
         unsafe { initramfs::Initramfs::from_phys(info.initramfs_phys, info.initramfs_size) }
             .expect("Invalid or missing initramfs archive");
 
-    kprintln!("[initramfs] Found {} modules", archive.len());
+    kprintln!("[initramfs] Found {} entries", archive.len());
     for i in 0..archive.len() {
         if let Some(entry) = archive.get(i) {
-            kprintln!("  [mod {i}] {} ({} bytes)", entry.name, entry.bytes.len());
+            kprintln!("  [entry {i:02}] {} ({} bytes)", entry.name, entry.bytes.len());
         }
     }
 
-    let init_elf = archive
-        .find("init")
-        .expect("init binary missing from initramfs");
+    let init_elf = archive.find("init").expect("init missing");
     let (init_pid, init_entry, init_stack) =
         task::create_user_process(init_elf, 16_384).expect("Failed spawning init");
 
-    let mod_names = [
+    let sys_mods = [
         "pci-bus",
+        "virtio-blk",
+        "cowfs",
         "display",
         "input",
         "compositor",
-        "demo-color",
-        "demo-text",
-        "demo-crash",
+        "portal",
+        "wasm-host",
     ];
-    for (idx, name) in mod_names.iter().enumerate() {
-        let bytes = archive
-            .find(name)
-            .expect("Required Phase 4 module missing from initramfs");
-        let mem = MemoryObject::from_bytes(bytes).expect("OOM copying initramfs module");
-        let cap = Capability::new_root(
-            KernelObject::Memory(mem),
-            rights::READ | rights::MAP | rights::DERIVE | rights::REVOKE,
-        );
-        task::insert_cap(init_pid, demo::INIT_SLOT_MOD_BASE + idx as u32, cap)
-            .expect("Failed inserting module cap into init");
+    for (i, name) in sys_mods.iter().enumerate() {
+        insert_mod(init_pid, &archive, name, demo::INIT_SLOT_MOD_BASE + i as u32);
     }
+    insert_mod(init_pid, &archive, "pkgmgr", demo::INIT_SLOT_MOD_PKGMGR);
+    insert_mod(init_pid, &archive, "os-panel", demo::INIT_SLOT_MOD_PANEL);
 
-    // Grant PCI root + ECAM MMIO strictly to `init` (transferred only to `pci-bus`).
+    let pkgs = ["music.pkg", "editor.pkg", "rogue.pkg"];
+    for (i, name) in pkgs.iter().enumerate() {
+        insert_mod(init_pid, &archive, name, demo::INIT_SLOT_PKG_BASE + i as u32);
+    }
+    insert_mod(init_pid, &archive, "user.pub", demo::INIT_SLOT_PUBKEY);
+
     let mut ecam_bus_count = 0u64;
     if let Some(cfg) = mcfg {
         let pci_root = Capability::new_root(
@@ -114,7 +121,6 @@ fn bootstrap_init_process(info: &BootInfo, mcfg: Option<acpi::McfgInfo>) {
         ecam_bus_count = u64::from(cfg.bus_count);
     }
 
-    // Grant GOP linear framebuffer capability strictly to `init` -> `display`.
     let fb_phys_aligned = info.framebuffer.phys_base & !(PAGE_SIZE - 1);
     let fb_offset = info.framebuffer.phys_base - fb_phys_aligned;
     let fb_pages = (info.framebuffer.size + fb_offset).div_ceil(PAGE_SIZE).max(1);
@@ -135,12 +141,8 @@ fn bootstrap_init_process(info: &BootInfo, mcfg: Option<acpi::McfgInfo>) {
     );
     task::insert_cap(init_pid, demo::INIT_SLOT_FB_INFO, fb_info_cap).unwrap();
 
-    // PS/2 fallback capabilities (ports 0x60..=0x64 + IRQ1 keyboard + IRQ12 mouse).
     let ps2_io = Capability::new_root(
-        KernelObject::IoPort {
-            base: 0x60,
-            count: 5,
-        },
+        KernelObject::IoPort { base: 0x60, count: 5 },
         rights::READ | rights::WRITE | rights::GRANT | rights::DERIVE | rights::REVOKE,
     );
     task::insert_cap(init_pid, demo::INIT_SLOT_PS2_IOPORT, ps2_io).unwrap();
@@ -179,7 +181,7 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     }
 
     kprintln!(
-        "[kernel] MyOS v0.4.0 ({}) microkernel starting",
+        "[kernel] MyOS v0.5.0 ({}) microkernel starting",
         arch::target::Arch::arch_name()
     );
     if Framebuffer::from_info(&info.framebuffer).is_some() {

@@ -37,52 +37,64 @@ jobs:
           curl -fsSL -o assets/fonts/OFL-Vazirmatn.txt \
             https://github.com/rastikerdar/vazirmatn/raw/v33.003/OFL.txt
 
-      - name: Install Rust nightly toolchain
+      - name: Install Rust nightly toolchain (incl. wasm32-unknown-unknown)
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly
           components: rust-src, llvm-tools
-          targets: x86_64-unknown-uefi, x86_64-unknown-none
+          targets: x86_64-unknown-uefi, x86_64-unknown-none, wasm32-unknown-unknown
 
       - name: Validate version matches git tag
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           WS_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
-          echo "Tag version: ${TAG_VERSION}, Workspace version: ${WS_VERSION}"
           if [ "${TAG_VERSION}" != "${WS_VERSION}" ]; then
-            echo "Error: tag version does not match Cargo.toml workspace version."
+            echo "Tag ${TAG_VERSION} != Cargo.toml ${WS_VERSION}"
             exit 1
           fi
 
-      - name: Run host unit tests (ABI, cowfs-core, text-engine, xtask)
+      - name: Run host unit tests (ABI, cowfs-core, pkg-format, text-engine, xtask)
         run: cargo test --workspace
 
-      - name: Build and package UEFI GPT image (release)
+      - name: Build & package UEFI GPT disk with signed WASM .pkg apps
         run: cargo xtask package --release
 
-      - name: Smoke test Phase 4 desktop in QEMU (headless)
+      - name: Smoke test first boot (install, deny permission, portal, zero-residue uninstall)
         run: |
           set +e
-          timeout 40s cargo xtask run --release --headless > target/serial-phase4.log 2>&1
+          timeout 45s cargo xtask run --release --headless > target/serial-p5-boot1.log 2>&1
           EXIT_CODE=$?
           set -e
-          cat target/serial-phase4.log
+          cat target/serial-p5-boot1.log
           if [ "${EXIT_CODE}" -ne 0 ] && [ "${EXIT_CODE}" -ne 124 ]; then
-            echo "QEMU exited unexpectedly with code ${EXIT_CODE}"
             exit 1
           fi
-          grep -q "\[display\] Online:" target/serial-phase4.log
-          grep -q "\[compositor\] Ready:" target/serial-phase4.log
-          grep -q "Rendered bilingual Persian/English surface" target/serial-phase4.log
-          grep -q "Grid reconfigured -> 4x3" target/serial-phase4.log
-          grep -q "reclaimed grid slot cleanly" target/serial-phase4.log
+          grep -q "Empty grid desktop ready" target/serial-p5-boot1.log
+          grep -q "Ed25519 OK" target/serial-p5-boot1.log
+          grep -q "Storage feature unavailable" target/serial-p5-boot1.log
+          grep -q "ZERO-RESIDUE stats:" target/serial-p5-boot1.log
+          grep -q "PHASE 5 FIRST BOOT COMPLETE" target/serial-p5-boot1.log
+
+      - name: Smoke test reboot persistence (uninstalled apps do not reappear)
+        run: |
+          set +e
+          timeout 45s cargo xtask run-existing --release --headless > target/serial-p5-boot2.log 2>&1
+          EXIT_CODE=$?
+          set -e
+          cat target/serial-p5-boot2.log
+          if [ "${EXIT_CODE}" -ne 0 ] && [ "${EXIT_CODE}" -ne 124 ]; then
+            exit 1
+          fi
+          grep -q "PHASE 5 REBOOT PERSISTENCE: PASS" target/serial-p5-boot2.log
+
+      - name: Re-package clean image for release artifact
+        run: cargo xtask format-disk --release
 
       - name: Generate SHA-256 checksum
         run: |
           cd dist
           sha256sum MyOS-*-UEFI-x86_64.img > SHA256SUMS.txt
-          cat SHA256SUMS.txt
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -99,17 +111,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
           name: MyOS-UEFI-x86_64
           path: dist
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           name: MyOS ${{ github.ref_name }}

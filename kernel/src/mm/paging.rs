@@ -18,22 +18,9 @@ impl AddressSpace {
         })
     }
 
-    pub fn kernel_ref() -> Self {
-        Self {
-            pml4_phys: arch_paging::kernel_master_pml4(),
-            is_kernel: true,
-        }
-    }
-
     #[inline]
     pub fn root_phys(&self) -> u64 {
         self.pml4_phys
-    }
-
-    pub fn activate(&self) {
-        if arch_paging::read_cr3() != self.pml4_phys {
-            arch_paging::write_cr3(self.pml4_phys);
-        }
     }
 
     pub fn map_4k(&self, virt: u64, phys: u64, flags: PageFlags) -> Result<(), ()> {

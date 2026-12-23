@@ -43,12 +43,6 @@ impl<T> SpinLock<T> {
             prev_irq,
         }
     }
-
-    #[inline]
-    pub fn unlock_leak_irq(guard: SpinLockGuard<'_, T>) {
-        // Explicit drop releases lock and restores prior IRQ state.
-        drop(guard);
-    }
 }
 
 pub struct SpinLockGuard<'a, T> {
@@ -59,14 +53,12 @@ pub struct SpinLockGuard<'a, T> {
 impl<T> Deref for SpinLockGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &Self::Target {
-        // SAFETY: Guard uniquely holds `self.lock`.
         unsafe { &*self.lock.data.get() }
     }
 }
 
 impl<T> DerefMut for SpinLockGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: Guard uniquely holds `self.lock`.
         unsafe { &mut *self.lock.data.get() }
     }
 }

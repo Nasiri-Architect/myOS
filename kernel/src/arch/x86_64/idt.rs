@@ -4,7 +4,6 @@
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::x86_64::{apic, gdt};
 use crate::{irq, kprintln, task};
@@ -65,7 +64,7 @@ impl IdtEntry {
         self.offset_low = handler as u16;
         self.selector = gdt::KERNEL_CS;
         self.ist = ist_index & 0x7;
-        self.type_attr = 0x8E; // Present, DPL 0, 64-bit interrupt gate.
+        self.type_attr = 0x8E;
         self.offset_mid = (handler >> 16) as u16;
         self.offset_high = (handler >> 32) as u32;
         self.zero = 0;
@@ -86,15 +85,9 @@ struct IdtCell(UnsafeCell<IdtTable>);
 unsafe impl Sync for IdtCell {}
 
 static IDT: IdtCell = IdtCell(UnsafeCell::new(IdtTable([IdtEntry::empty(); 256])));
-static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
-
-pub fn timer_ticks() -> u64 {
-    TIMER_TICKS.load(Ordering::Relaxed)
-}
 
 fn read_cr2() -> u64 {
     let val: u64;
-    // SAFETY: Reading CR2 in Ring 0 retrieves the faulting virtual address after #PF.
     unsafe {
         asm!("mov {}, cr2", out(reg) val, options(nomem, nostack, preserves_flags));
     }
@@ -166,7 +159,6 @@ global_asm!(
     ISR_NOERR 20
     ISR_NOERR 21
 
-    // Timer (32) + external IOAPIC IRQ lines (33..=47)
     ISR_NOERR 32
     ISR_NOERR 33
     ISR_NOERR 34
@@ -184,7 +176,6 @@ global_asm!(
     ISR_NOERR 46
     ISR_NOERR 47
 
-    // LAPIC spurious interrupt (255)
     ISR_NOERR 255
 
     isr_common:
@@ -204,7 +195,6 @@ global_asm!(
         push r14
         push r15
 
-        // Swap GS only when interrupting Ring 3 (`cs & 3 != 0`).
         test qword ptr [rsp + 144], 3
         jz 1f
         swapgs
@@ -280,7 +270,6 @@ unsafe extern "C" {
 
 #[unsafe(no_mangle)]
 extern "C" fn isr_dispatch(frame: *mut InterruptFrame) {
-    // SAFETY: Assembly stub builds a valid `InterruptFrame` aligned on the kernel stack.
     let f = unsafe { &*frame };
     let vec = f.vector;
 
@@ -289,10 +278,8 @@ extern "C" fn isr_dispatch(frame: *mut InterruptFrame) {
     }
 
     if vec == u64::from(apic::TIMER_VECTOR) {
-        let ticks = TIMER_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-        // Send EOI before context switching so the next thread still receives timer IRQs.
         apic::eoi();
-        task::on_timer_tick(ticks);
+        task::on_timer_tick(0);
         return;
     }
 
@@ -303,7 +290,6 @@ extern "C" fn isr_dispatch(frame: *mut InterruptFrame) {
         return;
     }
 
-    // CPU exception.
     let from_user = (f.cs & 3) == 3;
     let cr2 = if vec == 14 { read_cr2() } else { 0 };
     if from_user {
@@ -342,7 +328,7 @@ pub fn init() {
         (5, isr_stub_5, 0),
         (6, isr_stub_6, 0),
         (7, isr_stub_7, 0),
-        (8, isr_stub_8, 1), // IST1 dedicated stack for #DF.
+        (8, isr_stub_8, 1),
         (9, isr_stub_9, 0),
         (10, isr_stub_10, 0),
         (11, isr_stub_11, 0),
@@ -378,7 +364,6 @@ pub fn init() {
         (255, isr_stub_255),
     ];
 
-    // SAFETY: Single-core early boot before interrupts are enabled.
     unsafe {
         let idt = &mut *IDT.0.get();
         for (vec, stub, ist) in exc_stubs {
