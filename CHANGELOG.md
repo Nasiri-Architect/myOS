@@ -1,55 +1,60 @@
 # Changelog
 
-## MyOS v0.5.0 — 2026-12-23
+## MyOS v0.6.0 — 2026-12-23
 
 - **Product Name:** MyOS
-- **New Version:** 0.5.0
-- **Previous Version:** 0.4.0
+- **New Version:** 0.6.0
+- **Previous Version:** 0.5.0
 - **Release Date:** 2026-12-23
-- **Release Category:** MINOR (WASM app sandbox, signed `.pkg` format, immutable package manager, portal, and OS Management panel)
+- **Release Category:** MINOR (security hardening, architectural cleanup, and requirement-compliance fixes across P0-1..P0-6 and P1-7..P1-15)
 
 ### New Features
-- Added `pkg-format` (`no_std` + `alloc`): canonical binary `.pkg` archive (`MYOSPKG1`), manifest schema, and Ed25519 signing/verification via `ed25519-compact =2.6.1` (zero transitive deps) using user-owned local keys.
-- Added `app-sdk` (`wasm32-unknown-unknown`, `no_std`) wrapping surface, events, text rendering, volume storage, file-picker portal, time, and logging APIs with indistinguishable `ERR_UNSUPPORTED (-1)` denial.
-- Added standalone `apps/` WASM workspace with `music-mock` (`2x3`), `text-editor` (`6x6`/fullscreen, Persian/English + `portal`), and `rogue-app` (zero permissions, 6 unauthorized probes).
-- Added per-app sandboxed `user/wasm-host` process powered by `wasmi =2.0.6` (`validate`, `prefer-btree-collections`, `portable-dispatch`, fuel metering, 10 MiB `UserHeap`, startup/frame `rdtsc` profiling).
-- Added user-mediated `user/portal`, immutable `user/pkgmgr` (persistent registry in `cowfs` volume 1, zero-residue uninstall), and lightweight `user/os-panel` (`FA`/`EN` management UI).
-- Updated `user/compositor` (`LABEL_REMOVE_CLIENT`, `MAX_CLIENTS = 6`), `kernel/src/main.rs`, `user/init/src/main.rs`, `xtask` (local Ed25519 keygen, `wasm32` build, `.pkg` signing, 768 MiB RAM), and `.github/workflows/ci-release.yml`.
-- Added `docs/app-abi-and-threat-model.md`.
+- **P1-8 (`abi`, `cowfs-core`, `cowfs`, `pkgmgr`, `xtask`):** Dynamic 64-app registry (`pkgmgr::MAX_APPS = 64`), 256-volume `cowfs` v2 capacity, and read-only GPT Partition 3 (`MyOS Packages`, `MYOSPKGS`) served via `fs::BADGE_PKGSTORE`; removed all `.pkg` files from `initramfs.img`.
+- **P1-9 (`abi`, `pkgmgr`, `os-panel`, `init`):** Interactive `os-panel` controls over private `os_ctl` mailbox: install consent screen listing every requested permission and reason with per-permission ALLOW/DENY toggles, live permission editing, grid resize, keyboard layout toggle, and zero-residue uninstall.
+- **P1-10 (`kernel`, `abi`, `userlib`, `compositor`, `portal`, `pkgmgr`, `os-panel`, `wasm-host`, `init`):** Lightweight kernel notifications (`NOTIFY_CREATE`, `NOTIFY_SIGNAL`, `NOTIFY_WAIT`) and Weak-keyed timers (`TIMER_ARM`) replacing busy-polling loops (`100.0%` idle / `0.0%` busy in 1s desktop measurement).
+- **P1-11 (`abi`, `cowfs-core`, `cowfs`, `fslib`, `init`):** Added chunked/offset filesystem operations (`LABEL_VOL_WRITE_AT`, `LABEL_VOL_READ_AT`, `LABEL_VOL_FILE_SIZE`, `WRITE_FLAG_TRUNCATE`), `cowfs-core::{file_size, read_file_at, write_file_at}`, and transparent multi-chunk `fslib::{read_file, write_file, read_file_at, write_file_at, file_size}` for files larger than the 64 KiB SHM window, unaligned offsets, sparse zero blocks, and truncation.
+- **P1-12 (`abi`, `kernel`, `userlib`, `display`, `compositor`, `os-panel`, `wasm-host`, `init`, `xtask`):** Raised `compositor::MAX_CLIENTS` from `6` to `32`, allocated exact-size `(w * h * 4)` client surfaces freed/reallocated on removal and resize (with ping-pong slot swap in `os-panel`/`wasm-host`), added dynamic backbuffer allocation and viewport clamping for resolutions above `1920x1080` without asserting (verified at `2560x1440`), raised `sys_mem_create` limit to `16_384` pages, and added `--1440p` in `xtask`.
 
-### Bug Fixes
-- Fixed `xtask` OOM kill (`Killed`) caused by `fs::read("/dev/urandom")` reading indefinitely; replaced with `File::open` + `read_exact(&mut seed)` for exactly 32 bytes.
-- Re-exported `perm`, `pkgmgr`, `portal`, and `wasm_host` from `userlib/src/lib.rs` (`E0432` fix).
-- Replaced `static mut` references in `apps/text-editor/src/lib.rs` with an `UnsafeCell` wrapper to satisfy Rust 2024 `static_mut_refs`.
-- Pruned all 8 `dead_code` warnings across `myos-kernel` (`arch/mod.rs`, `arch/x86_64/mod.rs`, `apic.rs`, `idt.rs`, `console.rs`, `framebuffer.rs`, `mm/paging.rs`, `sync.rs`).
+### Bug Fixes & Security Hardening
+- **P0-1 (`cowfs`, `portal`, `fslib`, `pkgmgr`, `wasm-host`):** Replaced shared global `SHM_FS` and `SHM_PORTAL` buffers with private per-client/per-volume shared-memory objects bound strictly to each badged endpoint.
+- **P0-2 (`kernel`, `abi`, `compositor`, `portal`, `cowfs`, `init`):** Added capability-controlled `PROC_KILL` syscall (`24`), generation-tagged `compositor`/`portal` badges, surface/buffer zeroing and revocation, reparenting in `cap::unregister_node`, leaf-locked `FRAME_QUOTAS` reclamation on `MemoryObject::drop`, and `portal::LABEL_UNREGISTER_CLIENT`.
+- **P0-3 (`abi`, `portal`, `os-panel`, `init`):** Restricted portal approval/deny/status/list operations exclusively to a non-delegatable `portal::BADGE_APPROVER` capability held solely by `os-panel`; removed auto-approval and added destination app/filename picker.
+- **P0-4 (`abi`, `kernel`, `pkgmgr`, `wasm-host`, `init`, `xtask`):** Removed self-signed key extraction from `wasm-host`; verified strictly against the read-only trusted Ed25519 key from `pkgmgr`; stored verified installed images in immutable per-app `code_vol_id` volumes on `cowfs`; rejected oversized `app.wasm` with `ERR_TOO_LARGE` without truncation.
+- **P0-5 (`abi`, `cowfs-core`, `cowfs`, `pkgmgr`, `init`, `xtask`):** Stopped `cowfs` from auto-formatting on mount errors; formats automatically only on verifiably blank (all-zero) partitions or explicit `LABEL_FORMAT_EXPLICIT`; corrupt/non-blank/I/O mount errors enter read-only safe mode (`FS_ERR_READ_ONLY = 9`).
+- **P0-6 (`abi`, `compositor`, `init`):** Blocked unsolicited fullscreen and focus stealing; IPC fullscreen entry requires focus and a fresh single-use user activation token set by trusted clicks or keystrokes.
+- **P1-7 (`user/init`, `user/wasm-host`, `xtask`, `.github/workflows/ci-release.yml`):** Removed hard-coded demo script from production `init` (boots to empty desktop with `os-panel` only); moved demo scenario behind `demo-scenario` feature; added `denied_host_calls` summary logging and CI assertions ensuring `org.myos.rogue` has all 6 probes blocked (`denied_host_calls=6`) and never emits `SHOULD NOT APPEAR`.
+- **P1-12 notification fix (`init`, `os-panel`, `wasm-host`):** Added `rights::DERIVE` when passing badged send-only notification capabilities so `compositor`/`portal`/`pkgmgr` succeed in deriving child slots, fixing false client crash timeouts (`crashed; revoked & freed!`).
+- **P1-13 (`apps/text-editor`, `user/compositor`, `user/input`):** Saved `note.txt` immediately after Backspace (and treated `existing >= 0` in `app_init` so deleting the entire file stays empty on reboot), enlarged editor buffer from `256 B` to `4096 B`, added `\n` and `\t` (4 spaces) handling, mapped scancode `0x0F` to `'\t'`, reserved `Alt+Tab` for focus cycling so plain `Tab` reaches focused apps, and tracked `Alt` in `virtio-input`.
+- **P1-14 (`text-engine`):** Replaced unmaintained `rustybuzz =0.20.1` (`RUSTSEC-2026-0206`) with `harfrust =0.16.2` (`default-features = false, features = ["libm"]`, `#![forbid(unsafe_code)]`, `wasm` shaper disabled) to safely shape untrusted font bytes; added unit tests for Persian/ZWNJ/English shaping and malformed font rejection.
 
-### Improvements
-- Reduced `wasm-host` steady-state serial log frequency from every 120 frames to frames `1`, `1000`, and multiples of `50_000` to avoid COM1 spam during fast idle loops.
+### Improvements & Architectural Changes
+- **P1-15 (`userlib`, `user/display`):** Moved raw x86_64 `syscall` and `_rdtsc` instructions from `userlib/src/lib.rs` into `userlib/src/arch/{mod,x86_64}.rs` and replaced `user/display/src/simd.rs` with `user/display/src/arch/{mod,x86_64}.rs` (with portable scalar fallback).
 
-### Dependency Notes
-- `ed25519-compact = "=2.6.1"` (`default-features = false`, `opt_size`, `MIT`, zero transitive deps).
-- `wasmi = "=2.0.6"` (`default-features = false`, `validate`, `prefer-btree-collections`, `portable-dispatch`, `MIT OR Apache-2.0`; transitive: `spin v0.9.9`, `wasmi_collections v2.0.6`, `wasmi_core v2.0.6`, `wasmi_ir v2.0.6`, `wasmparser v0.228.0`).
+### Compatibility Changes
+- `compositor::MAX_CLIENTS` increased from `6` to `32` and internal `compositor::SLOT_*` offsets rearranged cleanly within `MAX_CAP_SLOTS = 128`.
+- Window focus cycling hotkey changed from plain `Tab` to `Alt+Tab` so focused apps receive plain `Tab`.
+- `cowfs` IPC adds `LABEL_VOL_WRITE_AT`, `LABEL_VOL_READ_AT`, and `LABEL_VOL_FILE_SIZE` while preserving backward compatibility for `LABEL_VOL_WRITE` and `LABEL_VOL_READ`.
+- Dependency update: replaced `rustybuzz =0.20.1` (and `unicode-bidi-mirroring`, `unicode-ccc`, `unicode-properties`, `unicode-script`) with `harfrust =0.16.2` (pulls `read-fonts =0.47.0`, `font-types =0.12.7`, `once_cell =1.21.4`, `spin =0.12.3`, `stable_deref_trait =1.2.1`, `yoke =0.8.4`, `zerofrom =0.1.8`, and build-time proc-macros `bytemuck_derive`, `synstructure`, `yoke-derive`, `zerofrom-derive`).
 
 ### Verification Status
-- Passed: `cargo test --workspace` (`12/12`: 4 `cowfs-core`, 2 `myos-abi`, 1 `pkg-format`, 1 `text-engine`, 4 `xtask`).
-- Passed: `cargo xtask run-existing --release` (reboot persistence on QEMU `q35` + OVMF + 768 MiB RAM, `1280x800` BGR, `tsc_khz=3,413,370`):
-  - `initramfs.img`: `3,782,512 B` (15 entries). Signed packages: `music.pkg` `124,813 B`, `editor.pkg` `127,186 B` (`wasm=4,089 B`, `asset=122,752 B`), `rogue.pkg` `1,649 B`, `user.pub` `32 B`.
-  - Release service sizes: `init` `23,456 B`, `pci-bus` `16,512 B`, `virtio-blk` `17,840 B`, `cowfs` `175,096 B`, `display` `17,128 B`, `input` `21,056 B`, `compositor` `27,112 B`, `portal` `85,080 B`, `wasm-host` `2,197,632 B`, `pkgmgr` `53,776 B`, `os-panel` `893,392 B`.
-  - `cowfs` mounted `gen=20, vols=2, used_blks=20, hash_entries=3`; `pkgmgr` reported `installed_mask=0x2` (only `text-editor` persisted; uninstalled apps absent): **`PHASE 5 REBOOT PERSISTENCE: PASS`**.
-  - `os-panel` rendered `400x528` (`lang=FA`); `org.myos.editor` loaded saved `note.txt` from its own volume.
-  - `org.myos.editor` metrics: `startup_cycles=1,151,150,284` (~`337 ms`), frame 1 `257,493` cycles (~`75.4 µs`), steady-state avg over `200,880` frames `11,828` cycles/frame (~`3.46 µs`).
-- Note: First-boot serial log lines (`music-mock` denied storage, `rogue-app`, `portal`, `ZERO-RESIDUE stats`) were not pasted in full, though Boot 2 confirms `cowfs` `gen=20`, `vols=2`, and `installed_mask=0x2` persisted cleanly from Boot 1. GitHub Actions CI run on tag `v0.5.0` remains to be executed after push.
+- Host unit tests: `cargo test --workspace` — **`18/18` PASS** (`7` `cowfs-core`, `2` `myos-abi`, `1` `pkg-format`, `3` `text-engine`, `5` `xtask`).
+- QEMU `1920x1080` (`--p0-tests --demo-scenario`): **PASS** (`p0-1`..`p0-4`, `p0-6`, `p1-8`..`p1-12`, `denied_host_calls=6`, zero false crashes, `PHASE 5 FIRST BOOT COMPLETE`).
+- QEMU `2560x1440` (`--1440p`): **PASS** (`3600` backbuffer pages, `os-panel` `800x960`, `editor` `1440x960`, `PHASE 5 REBOOT PERSISTENCE: PASS`).
+- Clean production release image (`format-disk`, `1280x800`): **PASS** (`0` apps installed, `os-panel` `400x528` only, zero `.pkg` in `initramfs.img`, zero `[test:` output).
+- Automated CI (`.github/workflows/ci-release.yml`) also verifies `p0-5` corrupt/blank disk handling and publishes tagged releases (`v0.6.0`).
 
 ### Known Limitations
-- `boot/` still logs `v0.4.0` cosmetically.
-- `wasmi` startup (~`337 ms`) is dominated by interpreter validation and `fontdue` TTF parsing; AOT/JIT replacement design is documented in `docs/app-abi-and-threat-model.md`.
-- Local `.pkg` packages are bundled read-only into `initramfs` for PoC installation.
-- Upstream `rustc 1.103.0-nightly` emits a `future-incompat` notice for `core v0.0.0` during `-Z build-std`.
+- Single-core (`-smp 1`) in QEMU PoC.
+- `pkgmgr` and `wasm-host` retain the `app.wasm <= 65,472 B` single-module limit tested by P0-4.
+- `fontdue =0.9.5` still depends on `ttf-parser =0.25.1` internally.
 
 ---
 
+## MyOS v0.5.0 — 2026-12-23
+- Verified signed `.pkg` format (`MYOSPKG1`), `ed25519-compact =2.6.1`, `app-sdk`, `wasm-host` (`wasmi =2.0.6`), `pkgmgr`, `portal`, `os-panel`, and reboot persistence.
+
 ## MyOS v0.4.0 — 2026-12-23
-- Verified grid compositor, SSE2 display (`1920x1080` ~57–61.5 FPS, `1280x800` ~132 FPS, dirty-rect cursor `8.5–26 µs`), PS/2 + `virtio-input` US/Persian ISIRI 9147 + ZWNJ (`Shift+Space` / `Shift+B`), `text-engine` (`demo-text` `889,192 B`, `cached_glyphs=140`), and crash reclamation.
+- Verified grid compositor, SSE2 display (`1920x1080` ~57–61.5 FPS, `1280x800` ~132 FPS, dirty-rect cursor `8.5–26 µs`), PS/2 + `virtio-input` US/Persian ISIRI 9147 + ZWNJ (`Shift+Space` / `Shift+B`), `text-engine`, and crash reclamation.
 
 ## MyOS v0.3.0 — 2026-12-21
 - Verified pure-ECAM `pci-bus` + MSI-X, modern `virtio-blk`, `cowfs` per-app volumes (zero-trace delete, reboot persistence, 5x `SIGKILL` recovery), and 11/11 unit tests.

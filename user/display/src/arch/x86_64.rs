@@ -1,14 +1,18 @@
-// user/display/src/simd.rs
-//! Inline-assembly 128-bit SSE2 rectangle blit and OS-safe runtime AVX2 capability check.
+// user/display/src/arch/x86_64.rs
+//! x86_64 display blit backend: 128-bit SSE2 `movdqu` and OS-safe AVX2 detection.
 //!
-//! Uses direct assembler `movdqu` instructions so the soft-float `x86_64-unknown-none`
-//! target never triggers `x86_softfloat_sse`. Because the kernel currently saves only the
-//! 512-byte FXSAVE area (XMM0..XMM15), AVX2 remains gated until kernel XSAVE support lands.
+//! Uses direct inline assembly so the soft-float `x86_64-unknown-none` target never
+//! triggers `x86_softfloat_sse`. Because the kernel currently saves only the 512-byte
+//! FXSAVE area (XMM0..XMM15), AVX2 remains gated until kernel XSAVE support lands.
 
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
 
-pub fn detect_avx2_os_safe() -> bool {
+pub const fn simd_name() -> &'static str {
+    "SSE2"
+}
+
+pub fn detect_wide_simd_os_safe() -> bool {
     let leaf1 = __cpuid(1);
     let osxsave = (leaf1.ecx & (1 << 27)) != 0;
     if !osxsave {
@@ -29,7 +33,8 @@ pub fn detect_avx2_os_safe() -> bool {
 /// # Safety
 /// Caller ensures `x + w <= src_stride`, `x + w <= dst_stride`, and both buffers
 /// are mapped and valid for `y + h` rows of `u32` pixels.
-pub unsafe fn blit_rect_sse2(
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn blit_rect(
     dst: *mut u32,
     dst_stride: usize,
     src: *const u32,

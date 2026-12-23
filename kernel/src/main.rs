@@ -15,6 +15,7 @@ mod initramfs;
 mod ipc;
 mod irq;
 mod mm;
+mod notify;
 mod sync;
 mod syscall;
 mod task;
@@ -77,7 +78,7 @@ fn bootstrap_init_process(info: &BootInfo, mcfg: Option<acpi::McfgInfo>) {
 
     let init_elf = archive.find("init").expect("init missing");
     let (init_pid, init_entry, init_stack) =
-        task::create_user_process(init_elf, 16_384).expect("Failed spawning init");
+        task::create_user_process(init_elf, 24_576).expect("Failed spawning init");
 
     let sys_mods = [
         "pci-bus",
@@ -95,10 +96,12 @@ fn bootstrap_init_process(info: &BootInfo, mcfg: Option<acpi::McfgInfo>) {
     insert_mod(init_pid, &archive, "pkgmgr", demo::INIT_SLOT_MOD_PKGMGR);
     insert_mod(init_pid, &archive, "os-panel", demo::INIT_SLOT_MOD_PANEL);
 
-    let pkgs = ["music.pkg", "editor.pkg", "rogue.pkg"];
-    for (i, name) in pkgs.iter().enumerate() {
-        insert_mod(init_pid, &archive, name, demo::INIT_SLOT_PKG_BASE + i as u32);
+    if archive.find("test-peer").is_some() {
+        insert_mod(init_pid, &archive, "test-peer", demo::INIT_SLOT_MOD_TEST_PEER);
     }
+
+    // Only the immutable root-of-trust public key lives in initramfs; all `.pkg` files
+    // reside on the disk package partition (`MyOS Packages`).
     insert_mod(init_pid, &archive, "user.pub", demo::INIT_SLOT_PUBKEY);
 
     let mut ecam_bus_count = 0u64;
@@ -181,7 +184,7 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     }
 
     kprintln!(
-        "[kernel] MyOS v0.5.0 ({}) microkernel starting",
+        "[kernel] MyOS v0.6.0 ({}) microkernel starting",
         arch::target::Arch::arch_name()
     );
     if Framebuffer::from_info(&info.framebuffer).is_some() {

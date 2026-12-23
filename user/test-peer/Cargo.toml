@@ -1,0 +1,17 @@
+# user/test-peer/Cargo.toml
+[package]
+name = "myos-test-peer"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "myos-test-peer"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+userlib = { path = "../../userlib" }

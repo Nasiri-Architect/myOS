@@ -4,15 +4,18 @@
 //! Client-embeddable Persian/English text shaping, BiDi layout (UAX #9), and glyph cache.
 //!
 //! Accepts raw font bytes supplied by the client so apps remain fully self-contained.
-//! Shaping is isolated behind `shape_run` so `rustybuzz` can be replaced by `harfrust` later.
+//! Shaping uses `harfrust` (pure-Rust HarfBuzz port, `#![forbid(unsafe_code)]`) with
+//! the `wasm` shaper feature disabled so untrusted package fonts are parsed safely.
 
 extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::marker::PhantomData;
 
-use fontdue::{Font, FontSettings, Metrics};
-use rustybuzz::{Direction, Face, UnicodeBuffer};
+use fontdue::{Font as RasterFont, FontSettings, Metrics};
+use harfrust::font::{Blob, Source};
+use harfrust::{Buffer, Direction, Font as ShapeFont, ShapeOptions, ShaperFont, shape};
 use unicode_bidi::{BidiInfo, Level};
 
 const MAX_CACHE_ENTRIES: usize = 512;
@@ -36,10 +39,11 @@ struct CachedGlyph {
 }
 
 pub struct TextEngine<'a> {
-    rb_face: Face<'a>,
-    fd_font: Font,
+    hb_font: ShapeFont,
+    fd_font: RasterFont,
     units_per_em: f32,
     cache: BTreeMap<(u16, u16), CachedGlyph>,
+    _marker: PhantomData<&'a [u8]>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -51,20 +55,22 @@ pub struct PositionedGlyph {
 }
 
 impl<'a> TextEngine<'a> {
-    pub fn from_font_bytes(font_bytes: &'a [u8]) -> Result<Self, &'static str> {
-        let rb_face = Face::from_slice(font_bytes, 0).ok_or("Invalid OpenType font face")?;
-        let units_per_em = rb_face.units_per_em() as f32;
+    pub fn from_font_bytes(font_bytes: &'static [u8]) -> Result<Self, &'static str> {
+        let hb_font = ShapeFont::new(Source::Blob(Blob::Static(font_bytes)), 0)
+            .ok_or("Invalid OpenType font face")?;
+        let units_per_em = hb_font.units_per_em() as f32;
         if units_per_em <= 0.0 {
             return Err("Font reports invalid units_per_em");
         }
-        let fd_font = Font::from_bytes(font_bytes, FontSettings::default())
+        let fd_font = RasterFont::from_bytes(font_bytes, FontSettings::default())
             .map_err(|_| "fontdue failed parsing font")?;
 
         Ok(Self {
-            rb_face,
+            hb_font,
             fd_font,
             units_per_em,
             cache: BTreeMap::new(),
+            _marker: PhantomData,
         })
     }
 
@@ -85,7 +91,7 @@ impl<'a> TextEngine<'a> {
     }
 
     fn shape_run(&self, text: &str, is_rtl: bool, scale: f32) -> Vec<PositionedGlyph> {
-        let mut buf = UnicodeBuffer::new();
+        let mut buf = Buffer::new();
         buf.push_str(text);
         buf.set_direction(if is_rtl {
             Direction::RightToLeft
@@ -94,9 +100,15 @@ impl<'a> TextEngine<'a> {
         });
         buf.guess_segment_properties();
 
-        let shaped = rustybuzz::shape(&self.rb_face, &[], buf);
-        let infos = shaped.glyph_infos();
-        let positions = shaped.glyph_positions();
+        let shaper_font = ShaperFont::new(&self.hb_font);
+        if shape(&shaper_font, &mut buf, ShapeOptions::new()).is_err()
+            || !buf.allocation_successful()
+        {
+            return Vec::new();
+        }
+
+        let infos = buf.glyph_infos();
+        let positions = buf.glyph_positions();
         let mut out = Vec::with_capacity(infos.len());
         for (info, pos) in infos.iter().zip(positions.iter()) {
             out.push(PositionedGlyph {
@@ -221,6 +233,8 @@ impl<'a> TextEngine<'a> {
 mod tests {
     use super::*;
 
+    static TEST_FONT: &[u8] = include_bytes!("../../assets/fonts/Vazirmatn-Regular.ttf");
+
     #[test]
     fn bidi_reorders_mixed_persian_and_english() {
         let line = "سلام Rust و 123";
@@ -229,5 +243,21 @@ mod tests {
         assert!(para.level.is_rtl());
         let (_levels, runs) = bidi.visual_runs(para, para.range.clone());
         assert!(runs.len() >= 2);
+    }
+
+    #[test]
+    fn harfrust_shapes_persian_zwnj_and_english() {
+        let engine = TextEngine::from_font_bytes(TEST_FONT).expect("load Vazirmatn");
+        let (rtl, glyphs, width) = engine.layout_line("می‌روم MyOS", 18.0);
+        assert!(rtl);
+        assert!(!glyphs.is_empty());
+        assert!(width > 0.0);
+    }
+
+    #[test]
+    fn harfrust_rejects_malformed_font_bytes() {
+        assert!(TextEngine::from_font_bytes(b"").is_err());
+        assert!(TextEngine::from_font_bytes(b"not-a-font").is_err());
+        assert!(TextEngine::from_font_bytes(b"\x00\x01\x00\x00").is_err());
     }
 }

@@ -9,9 +9,10 @@ publish.workspace = true
 
 [dependencies]
 # Pinned, no_std + alloc, default features disabled.
-# NOTE: rustybuzz 0.20.1 is flagged unmaintained (RUSTSEC-2026-0206, superseded by harfrust);
-# isolated strictly inside `text-engine/src/lib.rs` so swapping to harfrust later is local.
+# `harfrust` (pure-Rust HarfBuzz port, #![forbid(unsafe_code)]) replaces unmaintained
+# `rustybuzz` (RUSTSEC-2026-0206). The `wasm` feature stays disabled so untrusted
+# package fonts cannot execute embedded Wasm shaping tables.
 unicode-bidi = { version = "=0.3.18", default-features = false, features = ["hardcoded-data"] }
-rustybuzz = { version = "=0.20.1", default-features = false }
+harfrust = { version = "=0.16.2", default-features = false, features = ["libm"] }
 # `fontdue` only enables `#![no_std]` when `hashbrown` is enabled and `std` is disabled.
 fontdue = { version = "=0.9.5", default-features = false, features = ["hashbrown"] }

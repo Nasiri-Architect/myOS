@@ -250,6 +250,8 @@ fn input_main(has_virtio_input: u64) -> i64 {
                                     if pressed { mods |= input::MOD_SHIFT; } else { mods &= !input::MOD_SHIFT; }
                                 } else if sc == 29 || sc == 97 {
                                     if pressed { mods |= input::MOD_CTRL; } else { mods &= !input::MOD_CTRL; }
+                                } else if sc == 56 || sc == 100 {
+                                    if pressed { mods |= input::MOD_ALT; } else { mods &= !input::MOD_ALT; }
                                 } else if pressed && sc == 57 && (mods & input::MOD_CTRL) != 0 {
                                     layout ^= 1;
                                     let _ = ipc_reply(input::KIND_LAYOUT_CHANGED, layout, 0, 0, CAP_NONE);

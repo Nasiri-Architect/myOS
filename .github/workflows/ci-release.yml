@@ -57,39 +57,153 @@ jobs:
       - name: Run host unit tests (ABI, cowfs-core, pkg-format, text-engine, xtask)
         run: cargo test --workspace
 
-      - name: Build & package UEFI GPT disk with signed WASM .pkg apps
-        run: cargo xtask package --release
+      - name: Build & package UEFI GPT disk with P0/P1 tests + demo scenario
+        run: cargo xtask package --release --p0-tests --demo-scenario
 
-      - name: Smoke test first boot (install, deny permission, portal, zero-residue uninstall)
+      - name: Run P0-1..P0-4, P0-6, P1-8..P1-12 & demo scenario tests in QEMU at 1920x1080
         run: |
           set +e
-          timeout 45s cargo xtask run --release --headless > target/serial-p5-boot1.log 2>&1
+          timeout 120s cargo xtask run-existing --release --headless --1080p > target/serial-p0-1080p.log 2>&1
           EXIT_CODE=$?
           set -e
-          cat target/serial-p5-boot1.log
+          cat target/serial-p0-1080p.log
           if [ "${EXIT_CODE}" -ne 0 ] && [ "${EXIT_CODE}" -ne 124 ]; then
             exit 1
           fi
-          grep -q "Empty grid desktop ready" target/serial-p5-boot1.log
-          grep -q "Ed25519 OK" target/serial-p5-boot1.log
-          grep -q "Storage feature unavailable" target/serial-p5-boot1.log
-          grep -q "ZERO-RESIDUE stats:" target/serial-p5-boot1.log
-          grep -q "PHASE 5 FIRST BOOT COMPLETE" target/serial-p5-boot1.log
+          ! grep -q "\[test:.*: FAIL" target/serial-p0-1080p.log
+          ! grep -q "\.pkg (" target/serial-p0-1080p.log
+          ! grep -q "crashed; revoked & freed!" target/serial-p0-1080p.log
+          grep -q "\[cowfs\] Found read-only pkgstore GPT" target/serial-p0-1080p.log
+          grep -q "\[test:p1-10\] notifications + timers + idle desktop <2% CPU: PASS" target/serial-p0-1080p.log
+          grep -q "\[test:p1-11\] chunked/offset read/write (>64 KiB, unaligned, patch, truncate, quota, zero-residue): PASS" target/serial-p0-1080p.log
+          grep -q "\[test:p1-12\] compositor MAX_CLIENTS>=32 + exact-size surfaces + free on removal + full reject: PASS" target/serial-p0-1080p.log
+          grep -q "\[test:p0-1\] cowfs per-client SHM isolation: PASS" target/serial-p0-1080p.log
+          grep -q "\[test:p0-1\] portal per-client SHM isolation: PASS" target/serial-p0-1080p.log
+          grep -q "\[test:p0-2\] compositor badge generation + surface revoke/zero: PASS" target/serial-p0-1080p.log
+          grep -q "\[test:p0-2\] grandchild revoke after middle cap drop (ep + surface): PASS" target/serial-p0-1080p.log
+          grep -q "\[test:p0-2\] compositor 100 register/remove cycles: PASS" target/serial-p0-1080p.log
+          grep -q "\[test:p0-2\] cowfs 100 open/close cycles: PASS" target/serial-p0-1080p.log
+          grep -q "\[test:p0-2\] portal 20 register/unregister + revoke/zero cycles: PASS" target/serial-p0-1080p.log
+          grep -q "\[test:p0-2\] process kill on uninstall + invalid/repeat kill rejection: PASS" target/serial-p0-1080p.log
+          grep -q "\[test:p0-3\] portal approver separation (app + init rejected on live portal): PASS" target/serial-p0-1080p.log
+          grep -q "\[test:p0-3\] portal picker (list, approve dest+rename, deny wrong app, deny wipe): PASS" target/serial-p0-1080p.log
+          grep -q "\[test:p0-4\] pkgmgr rejects oversized app.wasm (no truncate, no vol leak): PASS" target/serial-p0-1080p.log
+          grep -q "\[test:p0-4\] pkgmgr + wasm-host reject self-signed untrusted pkg: PASS" target/serial-p0-1080p.log
+          grep -q "\[test:p1-8\] dynamic 64-app registry + disk pkgstore + full-reject + zero-residue: PASS" target/serial-p0-1080p.log
+          grep -q "\[test:p1-9\] consent manifest + selective install + live perm edit + grid + kbd layout + uninstall: PASS" target/serial-p0-1080p.log
+          grep -q "\[test:p0-6\] compositor blocks unsolicited fullscreen + focus steal: PASS" target/serial-p0-1080p.log
+          grep -q "\[wasm-host\] REJECTED package: UntrustedKey" target/serial-p0-1080p.log
+          grep -q "\[wasm-host\] 'org.myos.rogue' init complete: denied_host_calls=6" target/serial-p0-1080p.log
+          ! grep -q "SHOULD NOT APPEAR" target/serial-p0-1080p.log
+          grep -q "\[pkgmgr\] Loaded installed image 'org.myos.editor' from cowfs code_vol=" target/serial-p0-1080p.log
+          ! grep -q "\[portal\] Approved transfer of 53 B" target/serial-p0-1080p.log
+          grep -q "Empty grid desktop ready" target/serial-p0-1080p.log
+          grep -q "Ed25519 OK" target/serial-p0-1080p.log
+          grep -q "Storage feature unavailable" target/serial-p0-1080p.log
+          grep -q "ZERO-RESIDUE stats:" target/serial-p0-1080p.log
+          grep -q "PHASE 5 FIRST BOOT COMPLETE" target/serial-p0-1080p.log
 
-      - name: Smoke test reboot persistence (uninstalled apps do not reappear)
+      - name: Smoke test >1920x1080 resolution (2560x1440) without assert or fault
         run: |
           set +e
-          timeout 45s cargo xtask run-existing --release --headless > target/serial-p5-boot2.log 2>&1
+          timeout 45s cargo xtask run-existing --release --headless --1440p > target/serial-1440p.log 2>&1
+          EXIT_CODE=$?
+          set -e
+          cat target/serial-1440p.log
+          if [ "${EXIT_CODE}" -ne 0 ] && [ "${EXIT_CODE}" -ne 124 ]; then
+            exit 1
+          fi
+          grep -q "\[display\] Online: 2560x1440 (active 2560x1440)" target/serial-1440p.log
+          grep -q "\[compositor\] Ready: screen=2560x1440" target/serial-1440p.log
+          grep -q "PHASE 5 REBOOT PERSISTENCE: PASS" target/serial-1440p.log
+
+      - name: Smoke test reboot persistence (demo scenario disk)
+        run: |
+          set +e
+          timeout 60s cargo xtask run-existing --release --headless --1080p > target/serial-p5-boot2.log 2>&1
           EXIT_CODE=$?
           set -e
           cat target/serial-p5-boot2.log
           if [ "${EXIT_CODE}" -ne 0 ] && [ "${EXIT_CODE}" -ne 124 ]; then
             exit 1
           fi
+          grep -q "Loaded installed image 'org.myos.editor' from cowfs code_vol=" target/serial-p5-boot2.log
           grep -q "PHASE 5 REBOOT PERSISTENCE: PASS" target/serial-p5-boot2.log
 
-      - name: Re-package clean image for release artifact
-        run: cargo xtask format-disk --release
+      - name: Test P0-5 cowfs refuses to format corrupt non-blank partition and preserves data
+        run: |
+          python3 - <<'PY'
+          import shutil
+          src = "dist/MyOS-0.6.0-UEFI-x86_64.img"
+          dst = "target/corrupt-disk.img"
+          shutil.copyfile(src, dst)
+          base = 79872 * 512
+          with open(dst, "r+b") as f:
+              f.seek(base)
+              f.write(b"\xFF" * 8)
+              f.seek(base + 4096)
+              f.write(b"\xFF" * 8)
+              f.seek(base + 20 * 4096)
+              f.write(b"KEEP_MY_DATA_P05")
+          PY
+          set +e
+          timeout 30s cargo xtask run-existing --release --headless --disk target/corrupt-disk.img > target/serial-p0-5-corrupt.log 2>&1
+          EXIT_CODE=$?
+          set -e
+          cat target/serial-p0-5-corrupt.log
+          if [ "${EXIT_CODE}" -ne 0 ] && [ "${EXIT_CODE}" -ne 124 ]; then
+            exit 1
+          fi
+          grep -q "refusing to format (read-only safe mode)" target/serial-p0-5-corrupt.log
+          grep -q "cowfs read-only safe mode" target/serial-p0-5-corrupt.log
+          python3 - <<'PY'
+          with open("target/corrupt-disk.img", "rb") as f:
+              f.seek(79872 * 512 + 20 * 4096)
+              data = f.read(16)
+          assert data == b"KEEP_MY_DATA_P05", f"Data corrupted! got {data!r}"
+          print("[test:p0-5] corrupt partition preserved verbatim: PASS")
+          PY
+
+      - name: Test P0-5 cowfs formats verifiably blank partition cleanly
+        run: |
+          python3 - <<'PY'
+          import shutil
+          src = "dist/MyOS-0.6.0-UEFI-x86_64.img"
+          dst = "target/blank-disk.img"
+          shutil.copyfile(src, dst)
+          with open(dst, "r+b") as f:
+              f.seek(79872 * 512)
+              f.write(b"\x00" * (16 * 1024 * 1024))
+          PY
+          set +e
+          timeout 30s cargo xtask run-existing --release --headless --disk target/blank-disk.img > target/serial-p0-5-blank.log 2>&1
+          EXIT_CODE=$?
+          set -e
+          cat target/serial-p0-5-blank.log
+          if [ "${EXIT_CODE}" -ne 0 ] && [ "${EXIT_CODE}" -ne 124 ]; then
+            exit 1
+          fi
+          grep -q "Partition is verifiably blank (all zero bytes); formatting fresh cowfs" target/serial-p0-5-blank.log
+          grep -q "PHASE 5 FIRST BOOT COMPLETE" target/serial-p0-5-blank.log
+
+      - name: Package clean release image (no p0-tests, no demo-scenario) and verify empty desktop
+        run: |
+          cargo xtask format-disk --release
+          set +e
+          timeout 20s cargo xtask run-existing --release --headless > target/serial-clean.log 2>&1
+          EXIT_CODE=$?
+          set -e
+          cat target/serial-clean.log
+          if [ "${EXIT_CODE}" -ne 0 ] && [ "${EXIT_CODE}" -ne 124 ]; then
+            exit 1
+          fi
+          ! grep -q "\.pkg (" target/serial-clean.log
+          grep -q "\[cowfs\] Found read-only pkgstore GPT" target/serial-clean.log
+          grep -q "\[init\] Desktop ready (0 apps installed; OS Management panel only)" target/serial-clean.log
+          grep -q "\[os-panel\] Rendered OS Management panel" target/serial-clean.log
+          ! grep -q "\[pkgmgr\] Installed" target/serial-clean.log
+          ! grep -q "\[wasm-host\] Started" target/serial-clean.log
+          ! grep -q "\[test:" target/serial-clean.log
 
       - name: Generate SHA-256 checksum
         run: |

@@ -10,6 +10,7 @@ use crate::arch::PageFlags;
 use crate::arch::target::syscall::SyscallFrame;
 use crate::cap::{Capability, KernelObject, MemoryObject};
 use crate::ipc::{self, EndpointState, IpcMessage};
+use crate::notify::{self, NotificationState};
 use crate::sync::SpinLock;
 use crate::task;
 use crate::{irq, kprintln};
@@ -217,24 +218,21 @@ fn sys_cap_drop(f: &mut SyscallFrame) {
 fn sys_mem_create(f: &mut SyscallFrame) {
     let pages = f.rdi as usize;
     let dst_slot = f.rsi as u32;
-    if pages == 0 || pages > 4096 {
+    if pages == 0 || pages > 16_384 {
         return err_ret(f, SysError::InvalidArg);
     }
     let (pid, _) = task::current_ids();
     if let Err(e) = task::charge_process_frames(pid, pages) {
         return err_ret(f, e);
     }
-    let Some(mem) = MemoryObject::alloc_zeroed(pages) else {
+    let Some(mem) = MemoryObject::alloc_zeroed_for(pages, pid) else {
         task::uncharge_process_frames(pid, pages);
         return err_ret(f, SysError::OutOfMemory);
     };
     let cap = Capability::new_root(KernelObject::Memory(mem), rights::ALL);
     match task::insert_cap(pid, dst_slot, cap) {
         Ok(()) => ok_ret(f),
-        Err(e) => {
-            task::uncharge_process_frames(pid, pages);
-            err_ret(f, e)
-        }
+        Err(e) => err_ret(f, e),
     }
 }
 
@@ -248,7 +246,7 @@ fn sys_dma_alloc(f: &mut SyscallFrame) {
     if let Err(e) = task::charge_process_frames(pid, pages) {
         return err_ret(f, e);
     }
-    let Some(mem) = MemoryObject::alloc_contiguous_zeroed(pages) else {
+    let Some(mem) = MemoryObject::alloc_contiguous_zeroed_for(pages, pid) else {
         task::uncharge_process_frames(pid, pages);
         return err_ret(f, SysError::OutOfMemory);
     };
@@ -259,10 +257,7 @@ fn sys_dma_alloc(f: &mut SyscallFrame) {
             f.rdi = phys_base;
             ok_ret(f);
         }
-        Err(e) => {
-            task::uncharge_process_frames(pid, pages);
-            err_ret(f, e)
-        }
+        Err(e) => err_ret(f, e),
     }
 }
 
@@ -521,7 +516,7 @@ fn sys_proc_spawn(f: &mut SyscallFrame) {
 
     let elf_bytes = mem_obj.read_all();
     let (new_pid, entry_va, stack_top) =
-        match task::create_user_process(&elf_bytes, quota_pages.min(16_384)) {
+        match task::create_user_process(&elf_bytes, quota_pages.min(32_768)) {
             Ok(res) => res,
             Err(e) => return err_ret(f, e),
         };
@@ -572,6 +567,87 @@ fn sys_ep_create(f: &mut SyscallFrame) {
     }
 }
 
+fn sys_notify_create(f: &mut SyscallFrame) {
+    let dst_slot = f.rdi as u32;
+    let (pid, _) = task::current_ids();
+    let n = Arc::new(SpinLock::new(NotificationState::new()));
+    let cap = Capability::new_root(KernelObject::Notification(n), rights::ALL);
+    match task::insert_cap(pid, dst_slot, cap) {
+        Ok(()) => ok_ret(f),
+        Err(e) => err_ret(f, e),
+    }
+}
+
+fn sys_notify_signal(f: &mut SyscallFrame) {
+    let slot = f.rdi as u32;
+    let bits = f.rsi;
+    let (pid, _) = task::current_ids();
+    let Some(cap) = task::get_cap(pid, slot) else {
+        return err_ret(f, SysError::InvalidCapability);
+    };
+    if (cap.rights & rights::SEND) == 0 {
+        return err_ret(f, SysError::MissingRights);
+    }
+    let KernelObject::Notification(n) = cap.object else {
+        return err_ret(f, SysError::WrongObjectType);
+    };
+    let effective_bits = if cap.badge != 0 { cap.badge } else { bits };
+    notify::signal(&n, effective_bits);
+    ok_ret(f);
+}
+
+fn sys_notify_wait(f: &mut SyscallFrame) {
+    let slot = f.rdi as u32;
+    let (pid, _) = task::current_ids();
+    let Some(cap) = task::get_cap(pid, slot) else {
+        return err_ret(f, SysError::InvalidCapability);
+    };
+    if (cap.rights & rights::RECV) == 0 {
+        return err_ret(f, SysError::MissingRights);
+    }
+    let KernelObject::Notification(n) = cap.object else {
+        return err_ret(f, SysError::WrongObjectType);
+    };
+    let bits = notify::wait(&n);
+    f.rdi = bits;
+    ok_ret(f);
+}
+
+fn sys_timer_arm(f: &mut SyscallFrame) {
+    let slot = f.rdi as u32;
+    let bits = f.rsi;
+    let delay_ticks = f.rdx;
+    let period_ticks = f.r10;
+    let (pid, _) = task::current_ids();
+    let Some(cap) = task::get_cap(pid, slot) else {
+        return err_ret(f, SysError::InvalidCapability);
+    };
+    if (cap.rights & rights::SEND) == 0 {
+        return err_ret(f, SysError::MissingRights);
+    }
+    let KernelObject::Notification(n) = cap.object else {
+        return err_ret(f, SysError::WrongObjectType);
+    };
+    let effective_bits = if cap.badge != 0 { cap.badge } else { bits };
+    notify::arm_timer(&n, effective_bits, delay_ticks, period_ticks);
+    ok_ret(f);
+}
+
+fn sys_idle_stats(f: &mut SyscallFrame) {
+    let (pid, _) = task::current_ids();
+    let Some(self_cap) = task::get_cap(pid, 0) else {
+        return err_ret(f, SysError::InvalidCapability);
+    };
+    if (self_cap.rights & rights::MANAGE) == 0 {
+        return err_ret(f, SysError::MissingRights);
+    }
+    let (ticks, idle, total) = task::idle_stats();
+    f.rdi = ticks;
+    f.rsi = idle;
+    f.rdx = total;
+    ok_ret(f);
+}
+
 pub fn dispatch(f: &mut SyscallFrame) {
     match f.rax {
         nr::DEBUG_LOG => sys_debug_log(f),
@@ -602,6 +678,11 @@ pub fn dispatch(f: &mut SyscallFrame) {
         nr::IOPORT_READ => sys_ioport_read(f),
         nr::IOPORT_WRITE => sys_ioport_write(f),
         nr::PROC_KILL => sys_proc_kill(f),
+        nr::NOTIFY_CREATE => sys_notify_create(f),
+        nr::NOTIFY_SIGNAL => sys_notify_signal(f),
+        nr::NOTIFY_WAIT => sys_notify_wait(f),
+        nr::TIMER_ARM => sys_timer_arm(f),
+        nr::SYS_IDLE_STATS => sys_idle_stats(f),
         _ => err_ret(f, SysError::InvalidSyscall),
     }
 }

@@ -1,5 +1,6 @@
 // kernel/src/cap.rs
-//! Capability object model, derivation tree, strict narrowing, and cascading revocation.
+//! Capability object model, derivation tree with reparenting on drop, strict narrowing,
+//! cascading revocation, and creator-accounted MemoryObject lifetime tracking.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
@@ -11,6 +12,7 @@ use myos_abi::{HHDM_OFFSET, MAX_CAP_SLOTS, PAGE_SIZE};
 
 use crate::ipc::EndpointState;
 use crate::mm::frame;
+use crate::notify::NotificationState;
 use crate::sync::SpinLock;
 use crate::task::Pid;
 
@@ -24,10 +26,11 @@ pub fn alloc_node_id() -> u64 {
 pub struct MemoryObject {
     pub frames: Vec<u64>,
     pub owns_frames: bool,
+    pub owner_pid: Pid,
 }
 
 impl MemoryObject {
-    pub fn alloc_zeroed(pages: usize) -> Option<Arc<Self>> {
+    pub fn alloc_zeroed_for(pages: usize, owner_pid: Pid) -> Option<Arc<Self>> {
         let mut frames = Vec::with_capacity(pages);
         for _ in 0..pages {
             match frame::alloc_zeroed_frame() {
@@ -43,10 +46,11 @@ impl MemoryObject {
         Some(Arc::new(Self {
             frames,
             owns_frames: true,
+            owner_pid,
         }))
     }
 
-    pub fn alloc_contiguous_zeroed(pages: usize) -> Option<Arc<Self>> {
+    pub fn alloc_contiguous_zeroed_for(pages: usize, owner_pid: Pid) -> Option<Arc<Self>> {
         let base = frame::alloc_contiguous_zeroed(pages)?;
         let mut frames = Vec::with_capacity(pages);
         for i in 0..pages {
@@ -55,12 +59,12 @@ impl MemoryObject {
         Some(Arc::new(Self {
             frames,
             owns_frames: true,
+            owner_pid,
         }))
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Arc<Self>> {
-        let pages = bytes.len().div_ceil(PAGE_SIZE as usize).max(1);
-        let obj = Self::alloc_zeroed(pages)?;
+        let obj = Self::alloc_zeroed_for(bytes.len().div_ceil(PAGE_SIZE as usize).max(1), 0)?;
         let mut remaining = bytes.len();
         let mut src_off = 0usize;
         for &phys in &obj.frames {
@@ -104,8 +108,12 @@ impl MemoryObject {
 impl Drop for MemoryObject {
     fn drop(&mut self) {
         if self.owns_frames {
+            let count = self.frames.len();
             for &phys in &self.frames {
                 frame::free_frame(phys);
+            }
+            if self.owner_pid != 0 {
+                crate::task::uncharge_process_frames(self.owner_pid, count);
             }
         }
     }
@@ -114,6 +122,7 @@ impl Drop for MemoryObject {
 #[derive(Clone)]
 pub enum KernelObject {
     Endpoint(Arc<SpinLock<EndpointState>>),
+    Notification(Arc<SpinLock<NotificationState>>),
     Memory(Arc<MemoryObject>),
     Irq(u32),
     IoPort { base: u16, count: u16 },
@@ -226,9 +235,17 @@ pub fn register_node(node_id: u64, parent_id: Option<u64>, owner_pid: Pid, slot:
     }
 }
 
+/// Removes `node_id` from the derivation registry and reparents all direct children
+/// to `node_id`'s parent so dropping intermediate capabilities never breaks revocation.
 pub fn unregister_node(node_id: u64) {
     if let Some(reg) = CAP_REGISTRY.lock().as_mut() {
-        reg.remove(&node_id);
+        if let Some(removed) = reg.remove(&node_id) {
+            for rec in reg.values_mut() {
+                if rec.parent_id == Some(node_id) {
+                    rec.parent_id = removed.parent_id;
+                }
+            }
+        }
     }
 }
 

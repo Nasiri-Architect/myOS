@@ -30,6 +30,7 @@ members = [
     "user/rogue",
     "user/crasher",
     "user/fs-test",
+    "user/test-peer",
     "xtask",
 ]
 default-members = [
