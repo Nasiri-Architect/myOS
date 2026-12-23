@@ -36,7 +36,6 @@ fn sys_debug_log(f: &mut SyscallFrame) {
     if !task::current_process_validate_user(ptr, len, false) {
         return err_ret(f, SysError::Fault);
     }
-    // SAFETY: Range verified mapped, readable, and inside Ring-3 bounds.
     let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
     let msg = str::from_utf8(bytes).unwrap_or("<non-utf8>");
     let (pid, tid) = task::current_ids();
@@ -50,7 +49,6 @@ fn sys_thread_create(f: &mut SyscallFrame) {
     let user_stack_top = f.rdx;
     let arg0 = f.r10;
     let priority = (f.r8 as u8).min(2);
-
     let (caller_pid, _) = task::current_ids();
     let Some(proc_cap) = task::get_cap(caller_pid, proc_slot) else {
         return err_ret(f, SysError::InvalidCapability);
@@ -219,7 +217,7 @@ fn sys_cap_drop(f: &mut SyscallFrame) {
 fn sys_mem_create(f: &mut SyscallFrame) {
     let pages = f.rdi as usize;
     let dst_slot = f.rsi as u32;
-    if pages == 0 || pages > 256 {
+    if pages == 0 || pages > 4096 {
         return err_ret(f, SysError::InvalidArg);
     }
     let (pid, _) = task::current_ids();
@@ -273,7 +271,7 @@ fn sys_mmio_create(f: &mut SyscallFrame) {
     let phys_base = f.rsi;
     let page_count = f.rdx;
     let dst_slot = f.r10 as u32;
-    if page_count == 0 || page_count > 1024 || (phys_base & (PAGE_SIZE - 1)) != 0 {
+    if page_count == 0 || page_count > 4096 || (phys_base & (PAGE_SIZE - 1)) != 0 {
         return err_ret(f, SysError::InvalidArg);
     }
     let (pid, _) = task::current_ids();
@@ -329,11 +327,54 @@ fn sys_irq_alloc(f: &mut SyscallFrame) {
     }
 }
 
+fn sys_ioport_read(f: &mut SyscallFrame) {
+    let slot = f.rdi as u32;
+    let port = f.rsi as u16;
+    let (pid, _) = task::current_ids();
+    let Some(cap) = task::get_cap(pid, slot) else {
+        return err_ret(f, SysError::InvalidCapability);
+    };
+    if (cap.rights & rights::READ) == 0 {
+        return err_ret(f, SysError::MissingRights);
+    }
+    let KernelObject::IoPort { base, count } = cap.object else {
+        return err_ret(f, SysError::WrongObjectType);
+    };
+    if port < base || port >= base.saturating_add(count) {
+        return err_ret(f, SysError::InvalidArg);
+    }
+    f.rdi = u64::from(crate::arch::target::port_read_u8(port));
+    ok_ret(f);
+}
+
+fn sys_ioport_write(f: &mut SyscallFrame) {
+    let slot = f.rdi as u32;
+    let port = f.rsi as u16;
+    let val = f.rdx as u8;
+    let (pid, _) = task::current_ids();
+    let Some(cap) = task::get_cap(pid, slot) else {
+        return err_ret(f, SysError::InvalidCapability);
+    };
+    if (cap.rights & rights::WRITE) == 0 {
+        return err_ret(f, SysError::MissingRights);
+    }
+    let KernelObject::IoPort { base, count } = cap.object else {
+        return err_ret(f, SysError::WrongObjectType);
+    };
+    if port < base || port >= base.saturating_add(count) {
+        return err_ret(f, SysError::InvalidArg);
+    }
+    crate::arch::target::port_write_u8(port, val);
+    ok_ret(f);
+}
+
 fn sys_mem_map(f: &mut SyscallFrame) {
     let proc_slot = f.rdi as u32;
     let mem_slot = f.rsi as u32;
     let vaddr = f.rdx;
-    let req_rights = f.r10 as u32;
+    let raw_flags = f.r10 as u32;
+    let req_rights = raw_flags & !rights::MAP_WRITE_THROUGH;
+    let write_through = (raw_flags & rights::MAP_WRITE_THROUGH) != 0;
     let (caller_pid, _) = task::current_ids();
 
     let Some(proc_cap) = task::get_cap(caller_pid, proc_slot) else {
@@ -345,7 +386,6 @@ fn sys_mem_map(f: &mut SyscallFrame) {
     if target_pid != caller_pid && (proc_cap.rights & rights::MANAGE) == 0 {
         return err_ret(f, SysError::MissingRights);
     }
-
     let Some(mem_cap) = task::get_cap(caller_pid, mem_slot) else {
         return err_ret(f, SysError::InvalidCapability);
     };
@@ -383,14 +423,14 @@ fn sys_mem_map(f: &mut SyscallFrame) {
             if (req_rights & rights::EXECUTE) != 0 {
                 return err_ret(f, SysError::InvalidArg);
             }
-            let writable = (req_rights & rights::WRITE) != 0;
             match task::map_mmio_into_process(
                 target_pid,
                 phys_base,
                 page_count,
                 mem_cap.node_id,
                 vaddr,
-                writable,
+                (req_rights & rights::WRITE) != 0,
+                write_through,
             ) {
                 Ok(()) => ok_ret(f),
                 Err(e) => err_ret(f, e),
@@ -480,8 +520,10 @@ fn sys_proc_spawn(f: &mut SyscallFrame) {
     };
 
     let elf_bytes = mem_obj.read_all();
+    // Cap child frame quota at 16,384 pages (64 MiB) so the 1920x1080 compositor can
+    // allocate four ~8 MiB client shared-memory surfaces (8,100 pages total).
     let (new_pid, entry_va, stack_top) =
-        match task::create_user_process(&elf_bytes, quota_pages.min(256)) {
+        match task::create_user_process(&elf_bytes, quota_pages.min(16_384)) {
             Ok(res) => res,
             Err(e) => return err_ret(f, e),
         };
@@ -540,6 +582,8 @@ pub fn dispatch(f: &mut SyscallFrame) {
         nr::DMA_ALLOC => sys_dma_alloc(f),
         nr::MMIO_CREATE => sys_mmio_create(f),
         nr::IRQ_ALLOC => sys_irq_alloc(f),
+        nr::IOPORT_READ => sys_ioport_read(f),
+        nr::IOPORT_WRITE => sys_ioport_write(f),
         _ => err_ret(f, SysError::InvalidSyscall),
     }
 }

@@ -1,60 +1,67 @@
 # Changelog
 
-## MyOS v0.3.0 — 2026-12-21
+## MyOS v0.4.0 — 2026-12-23
 
 - **Product Name:** MyOS
-- **New Version:** 0.3.0
-- **Previous Version:** 0.2.0
-- **Release Date:** 2026-12-21
-- **Release Category:** MINOR (persistent user-space storage stack: PCI ECAM, modern virtio-blk, cowfs)
+- **New Version:** 0.4.0
+- **Previous Version:** 0.3.0
+- **Release Date:** 2026-12-23
+- **Release Category:** MINOR (user-space compositor, configurable grid, input, and Persian/English text stack)
 
 ### New Features
-- Added ACPI `MCFG` parser in `kernel/src/acpi.rs` and new syscalls `DMA_ALLOC (19)`, `MMIO_CREATE (20)`, and `IRQ_ALLOC (21)` plus `Mmio` mapping support in `MEM_MAP`.
-- Added contiguous physical frame allocation (`alloc_contiguous_zeroed`) and MSI-X IRQ vector allocation (`kernel/src/irq.rs`).
-- Added reusable zero-dependency `virtio` `no_std` crate implementing modern virtio 1.x PCI transport, feature negotiation, split virtqueue rings, and virtio-blk protocol.
-- Added user-space `pci-bus` service (pure ECAM discovery, BAR sizing, MSI-X entry programming, strict per-device capability delegation).
-- Added user-space `virtio-blk` driver service exposing shared-memory `read`/`write`/`flush` IPC backed by contiguous DMA buffers and MSI-X interrupts.
-- Added `cowfs-core` (`no_std`, zero heap allocation): BLAKE2b-256 content-addressed CoW filesystem, dual ping-pong superblocks with two flush barriers, per-app volumes with hard quotas, snapshots/rollback, secure-zero volume deletion, and tombstone-free backward-shift hash index.
-- Added user-space `cowfs` service (with GPT partition discovery), native `fslib` client library, and `fs-test` verification service (including reboot persistence check and mid-setup power-loss recovery handling).
-- Updated `xtask` to produce a dual-partition GPT image (38 MiB FAT32 ESP + 16 MiB `cowfs`) attached via `virtio-blk-pci,disable-legacy=on,disable-modern=off`, and added `run-existing` and `format-disk` commands.
-- Added `docs/cowfs-format.md` documenting the on-disk format, commit protocol, bounded GC design, and power-loss test procedure.
-- Added zero new external crate dependencies.
+- Enabled FPU/SSE2 in the kernel with per-thread 512-byte `FXSAVE64`/`FXRSTOR64` context switching, added `MAP_WRITE_THROUGH` for linear framebuffer mappings, and added capability-checked `IOPORT_READ (22)` / `IOPORT_WRITE (23)` syscalls for PS/2 fallback.
+- Extended `virtio` crate with `virtio/src/input.rs` and updated `pci-bus` to enumerate modern `virtio-input` (`0x1AF4:0x1052`) alongside `virtio-blk`.
+- Added user-space `display` service with double buffering, dirty-rectangle blitting, inline-assembly 128-bit SSE2 SIMD (AVX2 runtime-gated behind `OSXSAVE`/`XGETBV`), and serial frame profiling.
+- Added user-space `input` service supporting modern `virtio-input` and i8042 PS/2 fallback with US QWERTY and Persian (ISIRI 9147) layouts, `Ctrl+Space` switching, and ZWNJ (`U+200C`) via `Shift+Space` or `Shift+B`.
+- Added grid-based `compositor` (default `16x9`, live toggle to `4x3` via `Ctrl+G` or IPC), equal leftover margins, isolated `W x H` client SHM surfaces, focus borders, full-screen z-order (`F11`), capability-isolated input routing, and crash slot reclamation.
+- Added `text-engine` (`no_std` + `alloc`): `unicode-bidi =0.3.18` (UAX #9), `rustybuzz =0.20.1` (isolated shaping seam for future `harfrust` swap), and `fontdue =0.9.5` (`features = ["hashbrown"]`, bounded 512-entry glyph cache).
+- Added native demo clients: `demo-color` (`2x3` teal, `4x4` emerald), `demo-text` (`8x6` Vazirmatn OFL-1.1 bilingual Persian/English + live typing box), and `demo-crash` (intentional `#PF` proving compositor survival).
+- Added zero-ELF-footprint `UserHeap` (coalescing free-list allocator backed by `mem_create`/`mem_map`) in `userlib`.
+- Updated `xtask` (`-m 512M`, `-Z build-std=core,alloc,compiler_builtins` for user services, `--1080p` and `--virtio-input` flags) and `.github/workflows/ci-release.yml`.
+- Added `docs/display-protocol.md`.
 
 ### Bug Fixes
-- Resolved borrow conflict (`E0502`) in `cowfs-core` `write_file` by introducing `put_data_block_from_scratch_b(&mut self, dev)`.
-- Eliminated `cowfs` Ring-3 stack overflow (`#PF` at `cr2=0x7fff6fc0`) without enlarging the 32 KiB user stack by resetting `CowFs` and `hash_table` strictly in place (`.fill(...)`), moving `ZERO_BLOCK` to `.rodata`, adding `encode_superblock_into` / `decode_vol_table_into` / `decode_vol_root_into`, and storing `files_scratch` inside `CowFs`.
-- Added missing `rights::GRANT` flag when `cowfs` derives the badged per-volume endpoint capability in `LABEL_OPEN_VOL`, and added error logging/fallback reply if `ipc_reply` fails so clients cannot hang silently in `BlockedReply`.
-- Updated `user/fs-test/src/main.rs` to recover cleanly if power is lost between `create_volume(1)` and writing `persist.txt`.
+- Replaced `#[target_feature(enable = "avx2")]` and `_mm_*` intrinsics in `user/display/src/simd.rs` with inline-assembly 128-bit SSE2 `movdqu` (saving/restoring `xmm0`) to avoid `x86_softfloat_sse` errors on `x86_64-unknown-none`.
+- Fixed borrow conflict (`E0502`) in `user/compositor/src/main.rs` mouse-click hit testing by copying `c.rect` before mutating `clients[focus_idx]`.
+- Fixed `private_interfaces` warning on `PositionedGlyph` in `text-engine/src/lib.rs` and unused `mut` warning in `user/input/src/main.rs`.
+- Enabled `features = ["hashbrown"]` on `fontdue =0.9.5` in `text-engine/Cargo.toml` so `fontdue` activates `#![no_std]` (`E0463` fix).
+- Replaced bump-only `StaticArena` (which ran out of heap during `fontdue`/`rustybuzz` parsing and inflated `demo-text` ELF to 5.08 MiB) with dynamic `UserHeap`, shrinking `demo-text` to `889,192` bytes (5.7x smaller) and `initramfs.img` to `1,028,368` bytes.
+- Added `#[repr(C, align(16))]` to `FreeNode` in both `kernel/src/mm/heap.rs` and `userlib/src/lib.rs` so heap splits never leave 8-byte slivers that reject 16-byte-aligned allocations (`Box<FxState>` panic fix).
+- Raised `sys_proc_spawn` `quota_pages` cap from `4096` to `16,384` (64 MiB) so `1920x1080` compositor can allocate four `2025`-page client surfaces (`-8` `QuotaExceeded` fix).
 
 ### Improvements
-- Kept `cowfs` bounded in static `.bss` with zero unbounded caches or journals.
-- Preserved all Phase 2 regression tests (`server`, `client`, `rogue`, `crasher`) in `init`.
-- Updated `.github/workflows/ci-release.yml` to verify both initial boot tests and reboot persistence on the same disk image.
+- Increased kernel heap to 8 MiB, `USER_STACK_PAGES` to 16 (64 KiB), `MAX_CAP_SLOTS` to 96, `sys_mem_create`/`sys_mmio_create` cap to 4096 pages, and `init` frame quota to 16,384 pages.
+- Updated `boot/src/main.rs` version log string to `v0.4.0`.
+
+### Dependency Notes
+- Added strictly under `text-engine` (`default-features = false`):
+  - `unicode-bidi = "=0.3.18"` (`hardcoded-data`, `MIT OR Apache-2.0`)
+  - `rustybuzz = "=0.20.1"` (`MIT`; note `RUSTSEC-2026-0206` unmaintained notice)
+  - `fontdue = "=0.9.5"` (`hashbrown`, `MIT OR Apache-2.0 OR Zlib`)
+- Locked transitive crates: `allocator-api2 v0.2.22`, `bytemuck v1.25.2`, `core_maths v0.1.1`, `equivalent v1.0.3`, `foldhash v0.1.5`, `hashbrown v0.15.5`, `libm v0.2.16`, `smallvec v1.16.7`, `ttf-parser v0.25.1`, `unicode-bidi-mirroring v0.4.0`, `unicode-ccc v0.4.0`, `unicode-properties v0.1.5`, `unicode-script v0.5.9`.
 
 ### Verification Status
-- Passed: `cargo test --workspace` (`11/11` unit tests: 4 `cowfs-core` including RFC 7693 BLAKE2b-256 & mid-commit power loss, 3 `myos-abi`, 4 `xtask`).
-- Passed: `cargo xtask run --release --headless` (fresh disk, QEMU `q35` + OVMF + modern `virtio-blk-pci`):
-  - Release kernel virtual span: 100 KiB (`0xffffffff80000000..0xffffffff80019000`); `initramfs.img`: 329,528 bytes across 9 services.
-  - `pci-bus`: `00:03.0 BAR4=0xc000000000 (4 pg) MSI-X=true`.
-  - `virtio-blk`: `114688 sectors (56 MiB), flush=true`.
-  - `cowfs`: mounted GPT `LBA=79872` (`4096` blocks, `gen=1, vols=0, used_blks=12`).
-  - `fs-test`: write/read, quota enforcement (`9000 B` rejected on `8192 B` quota), cross-volume/path-escape/forged-admin isolation, snapshot/rollback, and zero-trace volume deletion (`vols=1, alloc_blks=15, hash_entries=1` exact match) — all **PASS**.
-  - Phase 2 regressions all **PASS** (`avg=50226 cycles/call`, `rogue` 6/6 rejected, `crasher` `#PF` isolated).
-- Passed: `cargo xtask run-existing --release --headless` (reboot persistence on same image):
-  - `cowfs` mounted `gen=9, vols=1, used_blks=15`.
-  - Surviving volume 1 verified and deleted volume 2 absent: **`PERSISTENCE TEST (REBOOT): PASS`**.
-- Passed: 5x abrupt `SIGKILL` power-loss recovery loop — every recovery mounted cleanly (`gen=5, vols=2, used_blks=18`, zero `Corrupt` errors) and verified surviving `vol1` data (`PASS`).
+- Passed: `cargo test --workspace` (`11/11`: 4 `cowfs-core`, 2 `myos-abi`, 1 `text-engine`, 4 `xtask`).
+- Passed: `cargo xtask run --release` (`1280x800`):
+  - `demo-text` rendered `640x528` (`cached_glyphs=140`), live `Ctrl+G` (`16x9 <-> 4x3`), `F11` fullscreen (`1280x800`), `Ctrl+Space` (`US <-> FA`), mouse tracking, `demo-crash` `#PF` reclamation, 1,200+ frames, full-screen SSE2 blit `~132 FPS` (`25.9M` cycles @ `3.415 GHz`).
+- Passed: `cargo xtask run --release --1080p` (`1920x1080`, `cell=120x120 margin=(0,0)`):
+  - `demo-text` rendered `960x720` (`cached_glyphs=140`), live grid switch `16x9 <-> 4x3`, `Ctrl+Space` (`FA`), `demo-crash` reclamation, 1,080+ frames.
+  - Full-screen `1920x1080` SSE2 blit: `55.2M–59.7M` cycles (`16.3–17.6 ms`, ~57–61.5 FPS @ `3.396 GHz`); dirty-rect mouse updates: `29k–89k` cycles (`8.5–26 µs`).
+- Pending: GitHub Actions CI/Release run on tag `v0.4.0` and user visual sign-off on Persian glyph shaping / ZWNJ appearance.
 
 ### Known Limitations
-- Single-core BSP execution, single snapshot per volume, flat filename namespace per volume.
-- `boot/` still logs `v0.2.0` cosmetically (bootloader required no functional change for Phase 3).
-- `myos-kernel` emits 9 harmless `dead_code` warnings for forward-declared diagnostic/HAL helpers.
-- The strict `fs-test` reboot assertion checks that `vol2` is absent, which intentionally flags a mismatch if a prior `SIGKILL` interrupted the test after `create_volume(2)` and before `delete_volume(2)`.
+- AVX2 blitting stays runtime-gated off until kernel migrates from `FXSAVE` to `XSAVE`.
+- Linear VRAM uses `WRITE_THROUGH` (PAT Write-Combining deferred).
+- `demo-text` currently commits its full surface on each keystroke rather than only the input-box dirty rect.
+- `myos-kernel` emits 8 harmless `dead_code` warnings for forward-declared diagnostic/HAL helpers.
 
 ---
 
+## MyOS v0.3.0 — 2026-12-21
+- Verified pure-ECAM `pci-bus` + MSI-X, modern `virtio-blk`, `cowfs` per-app volume filesystem (zero-trace delete, reboot persistence, 5x `SIGKILL` recovery), and 11/11 unit tests.
+
 ## MyOS v0.2.0 — 2026-12-21
-- Verified microkernel core (`96 KiB` release kernel, `84,336 B` initramfs), GDT/TSS/IDT, 4-level W^X paging, 4 MiB heap, xAPIC+IOAPIC preemption, `syscall`/`sysretq`, capability derivation/revocation, synchronous IPC (`avg=39967 cycles/call` release QEMU TCG), negative capability checks (`rogue`), and `#PF` isolation (`crasher`).
+- Verified microkernel core (`96 KiB` release kernel), GDT/TSS/IDT, 4-level W^X paging, xAPIC+IOAPIC preemption, `syscall`/`sysretq`, capabilities, IPC (`avg=39967 cycles/call`), `rogue`, and `crasher`.
 
 ## MyOS v0.1.0 — 2026-12-21
-- Verified UEFI-only bootloader (`uefi v0.42.0`, `default-features = false`), higher-half 20 KiB W^X kernel, GOP RGB/BGR `Hello World`, COM1 serial memory map, GPT+FAT32 ESP builder, and Apache License 2.0.
+- Verified UEFI-only bootloader (`uefi v0.42.0`), higher-half 20 KiB W^X kernel, GOP RGB/BGR `Hello World`, GPT+FAT32 ESP builder, and Apache License 2.0.

@@ -46,7 +46,6 @@ impl MemoryObject {
         }))
     }
 
-    /// Allocates physically contiguous zeroed frames suitable for PCIe DMA buffers.
     pub fn alloc_contiguous_zeroed(pages: usize) -> Option<Arc<Self>> {
         let base = frame::alloc_contiguous_zeroed(pages)?;
         let mut frames = Vec::with_capacity(pages);
@@ -69,7 +68,6 @@ impl MemoryObject {
                 break;
             }
             let chunk = remaining.min(PAGE_SIZE as usize);
-            // SAFETY: Each `phys` is a freshly allocated HHDM-mapped 4 KiB page.
             unsafe {
                 ptr::copy_nonoverlapping(
                     bytes.as_ptr().add(src_off),
@@ -94,7 +92,6 @@ impl MemoryObject {
     pub fn read_all(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.byte_len());
         for &phys in &self.frames {
-            // SAFETY: Frames remain valid while `&self` is borrowed.
             let slice = unsafe {
                 core::slice::from_raw_parts((HHDM_OFFSET + phys) as *const u8, PAGE_SIZE as usize)
             };
@@ -119,6 +116,7 @@ pub enum KernelObject {
     Endpoint(Arc<SpinLock<EndpointState>>),
     Memory(Arc<MemoryObject>),
     Irq(u32),
+    IoPort { base: u16, count: u16 },
     Mmio { phys_base: u64, page_count: u64 },
     PciRoot,
     Process(Pid),

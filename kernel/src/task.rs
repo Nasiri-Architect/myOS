@@ -1,5 +1,5 @@
 // kernel/src/task.rs
-//! Processes, threads, preemptive priority-aware round-robin scheduler, and memory mappings.
+//! Processes, threads (with per-thread FXSAVE/FXRSTOR SSE2 state), and priority scheduler.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -92,6 +92,7 @@ pub struct Thread {
     pub kernel_stack_frames: Vec<u64>,
     pub kernel_stack_top: u64,
     pub saved_rsp: u64,
+    pub fx_state: Box<context::FxState>,
     pub user_start: arch_syscall::UserStartInfo,
     pub ipc_out_msg: IpcMessage,
     pub ipc_out_cap: Option<Capability>,
@@ -220,9 +221,7 @@ fn alloc_kernel_stack(entry: extern "C" fn() -> !) -> Result<(Vec<u64>, u64, u64
         }
         frames.push(phys);
     }
-
     let top = stack_bottom + (KERNEL_STACK_SIZE as u64);
-    // SAFETY: Stack top is mapped writable and 16-byte aligned.
     let rsp = unsafe { context::prepare_initial_stack(top, entry) };
     Ok((frames, top, rsp))
 }
@@ -252,6 +251,7 @@ pub fn init() {
             kernel_stack_frames: frames,
             kernel_stack_top: top,
             saved_rsp: rsp,
+            fx_state: Box::new(context::FxState::default_user()),
             user_start: arch_syscall::UserStartInfo {
                 entry_va: 0,
                 user_stack_top: 0,
@@ -269,7 +269,7 @@ pub fn init() {
 }
 
 pub fn start_scheduling() -> ! {
-    let (next_rsp, next_top, next_tid, next_cr3) = {
+    let (next_rsp, next_top, next_tid, next_cr3, next_fx) = {
         let mut guard = SCHED.lock();
         let sched = guard.as_mut().unwrap();
         let next = sched.pick_next(None);
@@ -282,14 +282,15 @@ pub fn start_scheduling() -> ! {
             .get(&t.pid)
             .map(|p| p.space.root_phys())
             .unwrap_or_else(arch_paging::kernel_master_pml4);
-        (t.saved_rsp, t.kernel_stack_top, next, cr3)
+        let fx_ptr: *const context::FxState = &*t.fx_state;
+        (t.saved_rsp, t.kernel_stack_top, next, cr3, fx_ptr)
     };
 
     context::set_current_kernel_stack(next_top, next_tid);
     arch_paging::write_cr3(next_cr3);
+    unsafe { (*next_fx).restore() };
 
     let mut discarded_boot_rsp = 0u64;
-    // SAFETY: Transitions permanently away from boot stack into the first scheduled thread.
     unsafe {
         context::switch_context(&mut discarded_boot_rsp, next_rsp);
     }
@@ -321,7 +322,6 @@ pub fn create_user_process(elf_bytes: &[u8], frame_quota: usize) -> Result<(Pid,
         }
         stack_frames.push(phys);
     }
-
     let mut all_frames = loaded.private_frames;
     all_frames.extend(stack_frames);
 
@@ -397,6 +397,7 @@ pub fn spawn_user_thread(
             kernel_stack_frames: frames,
             kernel_stack_top: top,
             saved_rsp: rsp,
+            fx_state: Box::new(context::FxState::default_user()),
             user_start: arch_syscall::UserStartInfo {
                 entry_va,
                 user_stack_top,
@@ -599,6 +600,7 @@ pub fn map_mmio_into_process(
     cap_node_id: u64,
     vaddr: u64,
     writable: bool,
+    write_through: bool,
 ) -> Result<(), SysError> {
     if vaddr == 0 || (vaddr & (PAGE_SIZE - 1)) != 0 || (phys_base & (PAGE_SIZE - 1)) != 0 {
         return Err(SysError::InvalidAddress);
@@ -609,7 +611,12 @@ pub fn map_mmio_into_process(
     if end > USER_SPACE_MAX {
         return Err(SysError::InvalidAddress);
     }
-    let mut pf = PageFlags::USER | PageFlags::DEVICE;
+    let mut pf = PageFlags::USER
+        | if write_through {
+            PageFlags::WRITE_THROUGH
+        } else {
+            PageFlags::DEVICE
+        };
     if writable {
         pf |= PageFlags::WRITABLE;
     }
@@ -791,32 +798,51 @@ fn reschedule(new_state_for_current: Option<ThreadState>, preferred: Option<Tid>
             return;
         }
 
-        let cur_rsp_ptr: *mut u64 = &mut sched.threads.get_mut(&cur).unwrap().saved_rsp;
+        let (cur_rsp_ptr, cur_fx_ptr): (*mut u64, *mut context::FxState) = {
+            let ct = sched.threads.get_mut(&cur).unwrap();
+            (&mut ct.saved_rsp, &mut *ct.fx_state)
+        };
         sched.current_tid = next;
         let next_t = sched.threads.get_mut(&next).unwrap();
         next_t.state = ThreadState::Running;
         next_t.time_slice = DEFAULT_TIME_SLICE;
         let next_rsp = next_t.saved_rsp;
         let next_top = next_t.kernel_stack_top;
+        let next_fx_ptr: *const context::FxState = &*next_t.fx_state;
         let next_cr3 = sched
             .processes
             .get(&next_t.pid)
             .map(|p| p.space.root_phys())
             .unwrap_or_else(arch_paging::kernel_master_pml4);
 
-        Some((cur, next, cur_rsp_ptr, next_rsp, next_top, next_cr3))
+        Some((
+            cur,
+            next,
+            cur_rsp_ptr,
+            next_rsp,
+            next_top,
+            next_cr3,
+            cur_fx_ptr,
+            next_fx_ptr,
+        ))
     };
 
-    if let Some((cur, next, cur_rsp_ptr, next_rsp, next_top, next_cr3)) = switch_plan {
-        if from_timer && PREEMPT_LOG_COUNT.load(Ordering::Relaxed) < 5 {
+    if let Some((cur, next, cur_rsp_ptr, next_rsp, next_top, next_cr3, cur_fx_ptr, next_fx_ptr)) =
+        switch_plan
+    {
+        if from_timer && PREEMPT_LOG_COUNT.load(Ordering::Relaxed) < 3 {
             let n = PREEMPT_LOG_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
             kprintln!("[sched] timer preempt #{n}: tid={cur} -> tid={next}");
+        }
+        // SAFETY: Both `FxState` boxes stay pinned inside `SCHED.threads` across the switch.
+        unsafe {
+            (*cur_fx_ptr).save();
+            (*next_fx_ptr).restore();
         }
         context::set_current_kernel_stack(next_top, next);
         if arch_paging::read_cr3() != next_cr3 {
             arch_paging::write_cr3(next_cr3);
         }
-        // SAFETY: `SCHED` lock is released and `Thread`s live in pinned heap `Box`es.
         unsafe {
             context::switch_context(cur_rsp_ptr, next_rsp);
         }

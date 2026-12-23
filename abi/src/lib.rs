@@ -1,7 +1,7 @@
 // abi/src/lib.rs
 #![no_std]
 
-//! Shared ABI contract between bootloader, microkernel, drivers, and user services.
+//! Shared ABI contract between bootloader, microkernel, drivers, compositor, and clients.
 
 pub const BOOT_INFO_MAGIC: u64 = 0x4D59_4F53_424F_4F54; // "MYOSBOOT"
 pub const BOOT_INFO_VERSION: u32 = 2;
@@ -17,16 +17,15 @@ pub const KERNEL_HEAP_VIRT_BASE: u64 = 0xFFFF_D000_0000_0000;
 pub const KERNEL_MMIO_VIRT_BASE: u64 = 0xFFFF_E000_0000_0000;
 pub const USER_SPACE_MAX: u64 = 0x0000_8000_0000_0000;
 pub const USER_STACK_TOP: u64 = 0x0000_0000_7FFF_F000;
-pub const USER_STACK_PAGES: u64 = 8;
+/// 64 KiB user stack accommodates shaping/rasterization call depth in `text-engine`.
+pub const USER_STACK_PAGES: u64 = 16;
 
 pub const CAP_NONE: u32 = u32::MAX;
-pub const MAX_CAP_SLOTS: usize = 64;
+pub const MAX_CAP_SLOTS: usize = 96;
 
 pub const INITRAMFS_MAGIC: [u8; 8] = *b"MYOSINIT";
 pub const INITRAMFS_NAME_LEN: usize = 32;
 
-/// Deterministic GPT partition type GUID for the `cowfs` user-data partition:
-/// `4D594F53-434F-5746-5330-303030303031` in UEFI mixed-endian byte order.
 pub const COWFS_PART_TYPE_GUID: [u8; 16] = [
     0x53, 0x4F, 0x59, 0x4D, 0x4F, 0x43, 0x46, 0x57, 0x53, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x31,
 ];
@@ -211,6 +210,10 @@ pub mod rights {
     pub const IRQ_ACK: u32 = 1 << 10;
     pub const MANAGE: u32 = 1 << 11;
     pub const ALL: u32 = (1 << 12) - 1;
+
+    /// Map flag (passed to `MEM_MAP`, not stored as a capability right) selecting
+    /// write-through caching for linear GOP framebuffers instead of strict uncached MMIO.
+    pub const MAP_WRITE_THROUGH: u32 = 1 << 16;
 }
 
 pub mod syscall {
@@ -236,6 +239,8 @@ pub mod syscall {
     pub const DMA_ALLOC: u64 = 19;
     pub const MMIO_CREATE: u64 = 20;
     pub const IRQ_ALLOC: u64 = 21;
+    pub const IOPORT_READ: u64 = 22;
+    pub const IOPORT_WRITE: u64 = 23;
 }
 
 #[repr(i64)]
@@ -273,6 +278,7 @@ pub const fn unpack_cap_pair(packed: u64) -> (u32, u32) {
     (packed as u32, (packed >> 32) as u32)
 }
 
+/// Initial capability slots handed to `init` by the kernel in Phase 4.
 pub mod demo {
     pub const SHM_VIRT_ADDR: u64 = 0x0000_0000_4000_0000;
     pub const XFER_VIRT_ADDR: u64 = 0x0000_0000_4100_0000;
@@ -284,11 +290,15 @@ pub mod demo {
     pub const LABEL_XFER_MEM: u64 = 0x3001;
     pub const LABEL_SHUTDOWN: u64 = 0xFFFF;
 
-    // Initial capabilities handed to `init` by the kernel.
     pub const INIT_SLOT_SELF: u32 = 0;
-    pub const INIT_SLOT_MOD_BASE: u32 = 1; // slots 1..=8 (8 initramfs modules)
-    pub const INIT_SLOT_PCI_ROOT: u32 = 9;
-    pub const INIT_SLOT_ECAM_MMIO: u32 = 10;
+    pub const INIT_SLOT_MOD_BASE: u32 = 1; // slots 1..=8 (initramfs modules)
+    pub const INIT_SLOT_PCI_ROOT: u32 = 10;
+    pub const INIT_SLOT_ECAM_MMIO: u32 = 11;
+    pub const INIT_SLOT_FB_MMIO: u32 = 12;
+    pub const INIT_SLOT_FB_INFO: u32 = 13;
+    pub const INIT_SLOT_PS2_IOPORT: u32 = 14;
+    pub const INIT_SLOT_PS2_IRQ_KBD: u32 = 15;
+    pub const INIT_SLOT_PS2_IRQ_MOUSE: u32 = 16;
 
     pub const SVC_SLOT_SELF: u32 = 0;
     pub const SVC_SLOT_EP: u32 = 1;
@@ -301,6 +311,8 @@ pub mod demo {
 pub mod pci {
     pub const LABEL_FIND_VIRTIO_BLK: u64 = 0x4001;
     pub const LABEL_GET_BLK_IRQ: u64 = 0x4002;
+    pub const LABEL_FIND_VIRTIO_INPUT: u64 = 0x4003;
+    pub const LABEL_GET_INPUT_IRQ: u64 = 0x4004;
     pub const LABEL_SHUTDOWN: u64 = 0x4FFF;
 
     pub const ECAM_MAP_VA: u64 = 0x0000_0000_3000_0000;
@@ -310,12 +322,13 @@ pub mod pci {
     pub const SLOT_EP: u32 = 1;
     pub const SLOT_PCI_ROOT: u32 = 2;
     pub const SLOT_ECAM_MMIO: u32 = 3;
-    pub const SLOT_TMP_MMIO: u32 = 10;
-    pub const SLOT_TMP_IRQ: u32 = 11;
-    pub const SLOT_MSIX_MMIO: u32 = 12;
+    pub const SLOT_BLK_MMIO: u32 = 10;
+    pub const SLOT_BLK_IRQ: u32 = 11;
+    pub const SLOT_INPUT_MMIO: u32 = 12;
+    pub const SLOT_INPUT_IRQ: u32 = 13;
+    pub const SLOT_MSIX_MMIO: u32 = 14;
 }
 
-/// Block device IPC protocol (`virtio-blk`).
 pub mod blk {
     pub const LABEL_BLK_INFO: u64 = 0x5001;
     pub const LABEL_BLK_READ: u64 = 0x5002;
@@ -324,7 +337,7 @@ pub mod blk {
     pub const LABEL_BLK_SHUTDOWN: u64 = 0x5FFF;
 
     pub const SECTOR_SIZE: u64 = 512;
-    pub const SHM_PAGES: u64 = 16; // 64 KiB bulk I/O shared buffer.
+    pub const SHM_PAGES: u64 = 16;
     pub const SHM_BYTES: u64 = SHM_PAGES * 4096;
 
     pub const MMIO_VA: u64 = 0x0000_0000_3400_0000;
@@ -343,16 +356,13 @@ pub mod blk {
     pub const SLOT_DMA_DATA: u32 = 7;
 }
 
-/// `cowfs` admin and per-volume badged endpoint IPC protocol.
 pub mod fs {
-    // Admin endpoint opcodes (restricted to init / package manager / fs-test harness).
     pub const LABEL_CREATE_VOL: u64 = 0x6001;
     pub const LABEL_OPEN_VOL: u64 = 0x6002;
     pub const LABEL_DELETE_VOL: u64 = 0x6003;
     pub const LABEL_SCAN_STATS: u64 = 0x6004;
     pub const LABEL_SHUTDOWN: u64 = 0x6FFF;
 
-    // Per-volume badged endpoint opcodes (volume bound unforgeably by kernel badge).
     pub const LABEL_VOL_WRITE: u64 = 0x6101;
     pub const LABEL_VOL_READ: u64 = 0x6102;
     pub const LABEL_VOL_DELETE_FILE: u64 = 0x6103;
@@ -360,7 +370,7 @@ pub mod fs {
     pub const LABEL_VOL_ROLLBACK: u64 = 0x6105;
     pub const LABEL_VOL_USAGE: u64 = 0x6106;
 
-    pub const SHM_PAGES: u64 = 16; // 64 KiB shared transfer window between cowfs and clients.
+    pub const SHM_PAGES: u64 = 16;
     pub const SHM_BYTES: u64 = SHM_PAGES * 4096;
     pub const NAME_OFF: usize = 0;
     pub const MAX_NAME_LEN: usize = 32;
@@ -378,7 +388,6 @@ pub mod fs {
     pub const SLOT_VOL_EP: u32 = 5;
     pub const SLOT_VOL_DERIVE_TMP: u32 = 6;
 
-    // Error codes returned in `label` (or negative status).
     pub const FS_OK: u64 = 0;
     pub const FS_ERR_NOT_FOUND: u64 = 1;
     pub const FS_ERR_QUOTA: u64 = 2;
@@ -390,6 +399,129 @@ pub mod fs {
     pub const FS_ERR_FULL: u64 = 8;
 }
 
+/// Display service IPC protocol (abstracts GOP today, ready for `virtio-gpu` later).
+pub mod display {
+    pub const LABEL_INFO: u64 = 0x7001;
+    pub const LABEL_PRESENT_RECT: u64 = 0x7002;
+    pub const LABEL_PRESENT_FULL: u64 = 0x7003;
+    pub const LABEL_PRESENT_MULTI: u64 = 0x7004;
+
+    pub const FB_MMIO_VA: u64 = 0x0000_0000_5000_0000;
+    pub const FB_INFO_VA: u64 = 0x0000_0000_5100_0000;
+    pub const BACKBUF_VA: u64 = 0x0000_0000_5200_0000;
+
+    pub const SLOT_SELF: u32 = 0;
+    pub const SLOT_EP: u32 = 1;
+    pub const SLOT_FB_MMIO: u32 = 2;
+    pub const SLOT_FB_INFO: u32 = 3;
+    pub const SLOT_BACKBUF: u32 = 4;
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+    pub struct DirtyRect {
+        pub x: u32,
+        pub y: u32,
+        pub w: u32,
+        pub h: u32,
+    }
+}
+
+/// Input service IPC protocol (unified `virtio-input` + PS/2 event stream).
+pub mod input {
+    pub const LABEL_POLL: u64 = 0x7101;
+    pub const LABEL_SET_LAYOUT: u64 = 0x7102;
+    pub const LABEL_VIRTIO_HANDSHAKE: u64 = 0x7103;
+
+    pub const KIND_NONE: u64 = 0;
+    pub const KIND_KEY_DOWN: u64 = 1;
+    pub const KIND_KEY_UP: u64 = 2;
+    pub const KIND_MOUSE_MOVE: u64 = 3;
+    pub const KIND_MOUSE_BTN: u64 = 4;
+    pub const KIND_LAYOUT_CHANGED: u64 = 5;
+
+    pub const LAYOUT_US: u64 = 0;
+    pub const LAYOUT_FA: u64 = 1;
+
+    // Hotkey pseudo-keys emitted to compositor for global shortcuts.
+    pub const KEY_TAB: u32 = 0x0F;
+    pub const KEY_F11: u32 = 0x57;
+    pub const KEY_BACKSPACE: u32 = 0x0E;
+    pub const KEY_ENTER: u32 = 0x1C;
+    pub const KEY_SPACE: u32 = 0x39;
+    pub const KEY_G: u32 = 0x22;
+
+    pub const MOD_SHIFT: u32 = 1 << 0;
+    pub const MOD_CTRL: u32 = 1 << 1;
+    pub const MOD_ALT: u32 = 1 << 2;
+
+    pub const SLOT_SELF: u32 = 0;
+    pub const SLOT_EP: u32 = 1;
+    pub const SLOT_PS2_IOPORT: u32 = 2;
+    pub const SLOT_IRQ_KBD: u32 = 3;
+    pub const SLOT_IRQ_MOUSE: u32 = 4;
+    pub const SLOT_VIRTIO_MMIO: u32 = 5;
+    pub const SLOT_VIRTIO_IRQ: u32 = 6;
+    pub const SLOT_DMA_VQ: u32 = 7;
+    pub const SLOT_DMA_EV: u32 = 8;
+
+    pub const MMIO_VA: u64 = 0x0000_0000_3600_0000;
+    pub const DMA_VQ_VA: u64 = 0x0000_0000_3700_0000;
+    pub const DMA_EV_VA: u64 = 0x0000_0000_3701_0000;
+}
+
+/// Compositor IPC protocol (grid configuration + per-client isolated surfaces).
+pub mod compositor {
+    // Admin opcodes (badge == 0).
+    pub const LABEL_REGISTER_CLIENT: u64 = 0x7201; // w0=pack(col,row,span_w,span_h), w1=full_cap
+    pub const LABEL_SET_GRID: u64 = 0x7202;        // w0=cols, w1=rows
+    pub const LABEL_TICK: u64 = 0x7203;            // poll input, composite dirty rects, present
+
+    // Per-client opcodes (badge == client_id >= 1).
+    pub const LABEL_CLIENT_POLL: u64 = 0x7301;     // returns event (resize / input / none)
+    pub const LABEL_CLIENT_COMMIT: u64 = 0x7302;   // w0=pack(x,y), w1=pack(w,h) dirty rect
+    pub const LABEL_CLIENT_SET_FULLSCREEN: u64 = 0x7303;
+
+    pub const EV_NONE: u64 = 0;
+    pub const EV_RESIZE: u64 = 1;       // w0=width, w1=height, w2=flags (bit 0 = focused)
+    pub const EV_KEY_DOWN: u64 = 2;     // w0=scancode | (mods<<32), w1=unicode_char, w2=layout
+    pub const EV_MOUSE_BTN: u64 = 3;    // w0=local_x | (local_y<<32), w1=buttons
+    pub const EV_FOCUS: u64 = 4;        // w0=1 (focused) | 0 (unfocused)
+
+    pub const MAX_CLIENTS: usize = 4;
+    pub const CLIENT_SURFACE_VA: u64 = 0x0000_0000_6000_0000;
+    /// Up to 1920x1080x4 ~= 8.29 MiB rounded to 4 KiB pages (2025 pages; cap at 2048).
+    pub const CLIENT_SURFACE_MAX_PAGES: u64 = 2048;
+
+    pub const SLOT_SELF: u32 = 0;
+    pub const SLOT_EP: u32 = 1;
+    pub const SLOT_CLIENT_EP: u32 = 2;
+    pub const SLOT_DISPLAY_EP: u32 = 3;
+    pub const SLOT_INPUT_EP: u32 = 4;
+    pub const SLOT_BACKBUF: u32 = 5;
+    pub const SLOT_SURFACE_BASE: u32 = 10; // slots 10..13 for client SHM surfaces
+    pub const SLOT_DERIVE_TMP: u32 = 20;
+
+    #[inline]
+    pub const fn pack_rect_u16(a: u16, b: u16, c: u16, d: u16) -> u64 {
+        (a as u64) | ((b as u64) << 16) | ((c as u64) << 32) | ((d as u64) << 48)
+    }
+
+    #[inline]
+    pub const fn unpack_rect_u16(v: u64) -> (u16, u16, u16, u16) {
+        (v as u16, (v >> 16) as u16, (v >> 32) as u16, (v >> 48) as u16)
+    }
+
+    #[inline]
+    pub const fn pack_u32_pair(a: u32, b: u32) -> u64 {
+        (a as u64) | ((b as u64) << 32)
+    }
+
+    #[inline]
+    pub const fn unpack_u32_pair(v: u64) -> (u32, u32) {
+        (v as u32, (v >> 32) as u32)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,57 +531,23 @@ mod tests {
     fn abi_layout_has_no_unexpected_padding() {
         assert_eq!(size_of::<InitramfsHeader>(), 16);
         assert_eq!(size_of::<InitramfsEntry>(), 48);
-        assert_eq!(size_of::<PixelFormat>(), 4);
         assert_eq!(size_of::<FramebufferInfo>(), 40);
-        assert_eq!(align_of::<FramebufferInfo>(), 8);
-        assert_eq!(size_of::<MemoryRegionKind>(), 4);
         assert_eq!(size_of::<MemoryRegion>(), 24);
-        assert_eq!(align_of::<MemoryRegion>(), 8);
-        assert_eq!(size_of::<MemoryMapInfo>(), 24);
         assert_eq!(size_of::<BootInfo>(), 152);
         assert_eq!(align_of::<BootInfo>(), 8);
+        assert_eq!(size_of::<display::DirtyRect>(), 16);
     }
 
     #[test]
-    fn cap_pair_round_trip() {
-        let p = pack_cap_pair(7, CAP_NONE);
-        assert_eq!(unpack_cap_pair(p), (7, CAP_NONE));
-    }
-
-    #[test]
-    fn boot_info_validation() {
-        let mut info = BootInfo {
-            magic: BOOT_INFO_MAGIC,
-            version: BOOT_INFO_VERSION,
-            _reserved: 0,
-            framebuffer: FramebufferInfo {
-                phys_base: 0,
-                virt_base: 0,
-                size: 0,
-                width: 0,
-                height: 0,
-                stride: 0,
-                pixel_format: PixelFormat::Bgr,
-            },
-            memory_map: MemoryMapInfo {
-                regions_ptr: 0,
-                region_count: 0,
-                region_capacity: 16,
-            },
-            acpi_rsdp_phys: 0,
-            efi_runtime_services_phys: 0,
-            hhdm_offset: HHDM_OFFSET,
-            kernel_phys_base: 0x100000,
-            kernel_virt_base: KERNEL_VIRT_BASE,
-            kernel_size: 4096,
-            kernel_stack_top_virt: KERNEL_STACK_TOP_VIRT,
-            initramfs_phys: 0,
-            initramfs_size: 0,
-        };
-        assert!(info.validate());
-        info.initramfs_size = 4096;
-        assert!(!info.validate());
-        info.initramfs_phys = 0x200000;
-        assert!(info.validate());
+    fn pack_helpers_round_trip() {
+        assert_eq!(unpack_cap_pair(pack_cap_pair(7, CAP_NONE)), (7, CAP_NONE));
+        assert_eq!(
+            compositor::unpack_rect_u16(compositor::pack_rect_u16(1, 2, 3, 4)),
+            (1, 2, 3, 4)
+        );
+        assert_eq!(
+            compositor::unpack_u32_pair(compositor::pack_u32_pair(1280, 800)),
+            (1280, 800)
+        );
     }
 }

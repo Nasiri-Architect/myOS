@@ -1,5 +1,5 @@
 // kernel/src/arch/x86_64/mod.rs
-//! x86_64 kernel HAL implementation.
+//! x86_64 kernel HAL implementation including FPU/SSE2 enabling and `FXSAVE`/`FXRSTOR`.
 
 pub mod apic;
 pub mod context;
@@ -14,6 +14,54 @@ use core::arch::asm;
 use super::{Architecture, SerialPort};
 
 pub struct Arch;
+
+/// Enables hardware FPU/SSE2 for Ring-3 SIMD blitting and float math without forcing
+/// SSE codegen inside the kernel itself.
+pub fn enable_fpu_sse() {
+    let mut cr0: u64;
+    let mut cr4: u64;
+    // SAFETY: Executed once in Ring 0 on x86_64 (SSE2 is mandatory on the architecture).
+    unsafe {
+        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        cr0 &= !(1 << 2); // Clear EM (emulation).
+        cr0 &= !(1 << 3); // Clear TS (task switched).
+        cr0 |= 1 << 1;    // Set MP (monitor coprocessor).
+        asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack, preserves_flags));
+
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        cr4 |= 1 << 9;    // Set OSFXSR.
+        cr4 |= 1 << 10;   // Set OSXMMEXCPT.
+        asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
+    }
+}
+
+#[inline]
+pub fn port_read_u8(port: u16) -> u8 {
+    let val: u8;
+    // SAFETY: Syscall dispatcher validates caller holds an `IoPort` capability for `port`.
+    unsafe {
+        asm!(
+            "in al, dx",
+            in("dx") port,
+            out("al") val,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    val
+}
+
+#[inline]
+pub fn port_write_u8(port: u16, val: u8) {
+    // SAFETY: Syscall dispatcher validates caller holds an `IoPort` capability for `port`.
+    unsafe {
+        asm!(
+            "out dx, al",
+            in("dx") port,
+            in("al") val,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
 
 impl Architecture for Arch {
     type Console = serial::Com1;
@@ -30,7 +78,6 @@ impl Architecture for Arch {
     #[inline]
     fn irq_disable_save() -> bool {
         let rflags: u64;
-        // SAFETY: Reading RFLAGS and clearing IF in Ring 0 is always valid.
         unsafe {
             asm!(
                 "pushfq",
@@ -46,7 +93,6 @@ impl Architecture for Arch {
     #[inline]
     fn irq_restore(enabled: bool) {
         if enabled {
-            // SAFETY: Caller saved IF=1 prior to disabling interrupts.
             unsafe {
                 asm!("sti", options(nomem, nostack));
             }
@@ -55,7 +101,6 @@ impl Architecture for Arch {
 
     #[inline]
     fn read_timestamp() -> u64 {
-        // SAFETY: RDTSC is supported on all x86_64 CPUs.
         unsafe { core::arch::x86_64::_rdtsc() }
     }
 
@@ -70,7 +115,6 @@ impl Architecture for Arch {
 
     fn halt_forever() -> ! {
         loop {
-            // SAFETY: Fatal halt with interrupts masked.
             unsafe {
                 asm!("cli; hlt", options(nomem, nostack));
             }
@@ -79,8 +123,6 @@ impl Architecture for Arch {
 
     #[inline]
     fn idle_once() {
-        // SAFETY: Executed only inside the kernel idle thread with Ring 0 privileges.
-        // `sti; hlt` atomically enables interrupts for the immediately following halt.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }

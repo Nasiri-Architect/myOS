@@ -2,17 +2,17 @@
 #![no_std]
 
 //! Reusable modern virtio 1.x PCI transport crate (`no_std`, zero dependencies).
-//! Legacy and transitional virtio interfaces are deliberately excluded.
 
 pub mod blk;
+pub mod input;
 pub mod queue;
 
 use core::ptr;
 
 pub const VIRTIO_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_DEV_BLK_MODERN: u16 = 0x1042;
+pub const VIRTIO_DEV_INPUT_MODERN: u16 = 0x1052;
 
-// Common configuration MMIO offsets (Virtio Spec 1.2, Section 4.1.4.3).
 pub const COMMON_DEVICE_FEATURE_SELECT: usize = 0x00;
 pub const COMMON_DEVICE_FEATURE: usize = 0x04;
 pub const COMMON_DRIVER_FEATURE_SELECT: usize = 0x08;
@@ -29,7 +29,6 @@ pub const COMMON_QUEUE_DESC: usize = 0x20;
 pub const COMMON_QUEUE_DRIVER: usize = 0x28;
 pub const COMMON_QUEUE_DEVICE: usize = 0x30;
 
-// Device status flags.
 pub const STATUS_ACKNOWLEDGE: u8 = 1;
 pub const STATUS_DRIVER: u8 = 2;
 pub const STATUS_DRIVER_OK: u8 = 4;
@@ -50,7 +49,6 @@ pub struct ModernTransport {
 impl ModernTransport {
     #[inline]
     pub fn read_u8(&self, off: usize) -> u8 {
-        // SAFETY: Caller maps the virtio MMIO BAR uncached RW at `common_va`.
         unsafe { ptr::read_volatile((self.common_va + off) as *const u8) }
     }
 
@@ -81,7 +79,6 @@ impl ModernTransport {
 
     #[inline]
     pub fn write_u64(&self, off: usize, val: u64) {
-        // Split into two 32-bit writes for maximum compatibility with MMIO bridges.
         self.write_u32(off, val as u32);
         self.write_u32(off + 4, (val >> 32) as u32);
     }
@@ -113,8 +110,6 @@ impl ModernTransport {
         self.write_u32(COMMON_DRIVER_FEATURE, (features >> 32) as u32);
     }
 
-    /// Performs modern Virtio 1.x initialization and feature negotiation.
-    /// Rejects any device that does not advertise `VIRTIO_F_VERSION_1`.
     pub fn negotiate_features(&self, desired: u64) -> Result<u64, &'static str> {
         self.reset();
         self.write_u8(COMMON_DEVICE_STATUS, STATUS_ACKNOWLEDGE);
@@ -177,7 +172,6 @@ impl ModernTransport {
 
     #[inline]
     pub fn notify_queue(&self, notify_addr: usize, queue_idx: u16) {
-        // SAFETY: `notify_addr` lies within the mapped virtio NOTIFY capability region.
         unsafe { ptr::write_volatile(notify_addr as *mut u16, queue_idx) }
     }
 }

@@ -1,5 +1,5 @@
 // kernel/src/mm/heap.rs
-//! Minimal coalescing free-list kernel heap allocator (zero external crates).
+//! Minimal 16-byte-aligned coalescing free-list kernel heap allocator (8 MiB mapped RW+NX).
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
@@ -11,10 +11,12 @@ use crate::arch::target::paging;
 use crate::mm::frame;
 use crate::sync::SpinLock;
 
-const HEAP_PAGES: u64 = 1024; // 4 MiB mapped RW+NX at boot.
+const HEAP_PAGES: u64 = 2048; // 8 MiB mapped RW+NX at boot.
 const HEAP_SIZE: usize = (HEAP_PAGES * PAGE_SIZE) as usize;
 
-#[repr(C)]
+/// Force 16-byte alignment so splits never leave an unaligned 8-byte sliver that would
+/// cause 16-byte-aligned allocations (such as `FxState`) to skip the free list.
+#[repr(C, align(16))]
 struct FreeNode {
     size: usize,
     next: *mut FreeNode,
@@ -58,18 +60,15 @@ impl HeapState {
             let cur_addr = cur as usize;
             let cur_size = unsafe { (*cur).size };
             let cur_next = unsafe { (*cur).next };
-
             let aligned_addr = align_up(cur_addr, align);
             let front_pad = aligned_addr - cur_addr;
-
-            // Skip if front padding would leave an unusable sliver smaller than FreeNode.
             let usable_front = front_pad == 0 || front_pad >= min_node;
+
             if usable_front && cur_size >= front_pad.saturating_add(req_size) {
                 let tail_offset = front_pad + req_size;
                 let tail_size = cur_size - tail_offset;
                 let tail_ptr = if tail_size >= min_node {
                     let t = (cur_addr + tail_offset) as *mut FreeNode;
-                    // SAFETY: Tail sits within the free block and is aligned to `align_of::<FreeNode>()`.
                     unsafe {
                         (*t).size = tail_size;
                         (*t).next = cur_next;
@@ -80,7 +79,6 @@ impl HeapState {
                 };
 
                 if front_pad >= min_node {
-                    // SAFETY: Keep leading padding block in the free list.
                     unsafe {
                         (*cur).size = front_pad;
                         (*cur).next = tail_ptr;
@@ -88,14 +86,12 @@ impl HeapState {
                 } else if prev.is_null() {
                     self.head = tail_ptr;
                 } else {
-                    // SAFETY: `prev` is a valid live node in the singly linked free list.
                     unsafe {
                         (*prev).next = tail_ptr;
                     }
                 }
                 return aligned_addr as *mut u8;
             }
-
             prev = cur;
             cur = cur_next;
         }
@@ -118,24 +114,19 @@ impl HeapState {
             cur = unsafe { (*cur).next };
         }
 
-        // SAFETY: Freed block is uniquely owned by caller and satisfies FreeNode alignment/size.
         unsafe {
             (*node).size = freed_size;
             (*node).next = cur;
         }
-
-        // Coalesce with next block if immediately adjacent.
         if !cur.is_null() && node_addr + freed_size == (cur as usize) {
             unsafe {
                 (*node).size += (*cur).size;
                 (*node).next = (*cur).next;
             }
         }
-
         if prev.is_null() {
             self.head = node;
         } else {
-            // SAFETY: `prev` is valid and precedes `node` in address order.
             unsafe {
                 if (prev as usize) + (*prev).size == node_addr {
                     (*prev).size += (*node).size;
@@ -154,7 +145,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        HEAP.lock().dealloc(ptr, layout);
+        HEAP.lock().dealloc(ptr, layout)
     }
 }
 
@@ -168,7 +159,6 @@ pub fn init() -> usize {
 
     let mut state = HEAP.lock();
     let root = KERNEL_HEAP_VIRT_BASE as *mut FreeNode;
-    // SAFETY: Entire heap region is mapped writable and freshly zeroed.
     unsafe {
         (*root).size = HEAP_SIZE;
         (*root).next = ptr::null_mut();

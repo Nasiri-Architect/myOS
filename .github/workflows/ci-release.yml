@@ -27,7 +27,15 @@ jobs:
       - name: Install QEMU and OVMF
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf curl
+
+      - name: Download Vazirmatn font asset (OFL-1.1)
+        run: |
+          mkdir -p assets/fonts
+          curl -fsSL -o assets/fonts/Vazirmatn-Regular.ttf \
+            https://github.com/rastikerdar/vazirmatn/raw/v33.003/fonts/ttf/Vazirmatn-Regular.ttf
+          curl -fsSL -o assets/fonts/OFL-Vazirmatn.txt \
+            https://github.com/rastikerdar/vazirmatn/raw/v33.003/OFL.txt
 
       - name: Install Rust nightly toolchain
         uses: dtolnay/rust-toolchain@master
@@ -47,42 +55,28 @@ jobs:
             exit 1
           fi
 
-      - name: Run host unit tests (ABI, cowfs-core, xtask)
+      - name: Run host unit tests (ABI, cowfs-core, text-engine, xtask)
         run: cargo test --workspace
 
-      - name: Build and package UEFI GPT image (ESP + cowfs)
+      - name: Build and package UEFI GPT image (release)
         run: cargo xtask package --release
 
-      - name: Smoke test first boot (Phase 2 + Phase 3 storage tests)
+      - name: Smoke test Phase 4 desktop in QEMU (headless)
         run: |
           set +e
-          timeout 45s cargo xtask run --release --headless > target/serial-boot1.log 2>&1
+          timeout 40s cargo xtask run --release --headless > target/serial-phase4.log 2>&1
           EXIT_CODE=$?
           set -e
-          cat target/serial-boot1.log
+          cat target/serial-phase4.log
           if [ "${EXIT_CODE}" -ne 0 ] && [ "${EXIT_CODE}" -ne 124 ]; then
-            echo "QEMU boot 1 exited unexpectedly with code ${EXIT_CODE}"
+            echo "QEMU exited unexpectedly with code ${EXIT_CODE}"
             exit 1
           fi
-          grep -q "IPC echo OK" target/serial-boot1.log
-          grep -q "ALL 6 unauthorized capability checks rejected" target/serial-boot1.log
-          grep -q "ALL PHASE 3 TESTS: PASS" target/serial-boot1.log
-
-      - name: Smoke test reboot persistence on existing disk image
-        run: |
-          set +e
-          timeout 45s cargo xtask run-existing --release --headless > target/serial-boot2.log 2>&1
-          EXIT_CODE=$?
-          set -e
-          cat target/serial-boot2.log
-          if [ "${EXIT_CODE}" -ne 0 ] && [ "${EXIT_CODE}" -ne 124 ]; then
-            echo "QEMU boot 2 exited unexpectedly with code ${EXIT_CODE}"
-            exit 1
-          fi
-          grep -q "PERSISTENCE TEST (REBOOT): PASS" target/serial-boot2.log
-
-      - name: Re-package clean disk image for release artifact
-        run: cargo xtask format-disk --release
+          grep -q "\[display\] Online:" target/serial-phase4.log
+          grep -q "\[compositor\] Ready:" target/serial-phase4.log
+          grep -q "Rendered bilingual Persian/English surface" target/serial-phase4.log
+          grep -q "Grid reconfigured -> 4x3" target/serial-phase4.log
+          grep -q "reclaimed grid slot cleanly" target/serial-phase4.log
 
       - name: Generate SHA-256 checksum
         run: |

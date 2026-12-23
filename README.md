@@ -4,52 +4,53 @@ Minimalist, from-scratch 64-bit microkernel operating system written in Rust (`n
 
 ## Core Features Status
 
-### Implemented & Verified (Phases 1–3, `v0.1.0` -> `v0.3.0`)
-- **Phase 1 (`v0.1.0`, verified):** UEFI bootloader (`myos-boot`), strict ELF64 W^X loader, higher-half kernel, GOP framebuffer renderer (RGB/BGR, CC0-1.0 8x8 ASCII font), COM1 serial, pure-Rust GPT+FAT32 ESP packager (`xtask`), Apache License 2.0.
-- **Phase 2 (`v0.2.0`, verified):** GDT/TSS/IDT, bitmap frame allocator, 4-level W^X paging, 4 MiB kernel heap, ACPI MADT, xAPIC + IOAPIC, 100 Hz LAPIC preemption, `syscall`/`sysretq`, capability derivation/revocation tree, synchronous IPC (`avg=39967 cycles/call` standalone release QEMU TCG), `MYOSINIT` initramfs, `userlib`, and demos (`init`, `server`, `client`, `rogue`, `crasher`).
-- **Phase 3 (`v0.3.0`, verified in `--release --headless` on QEMU `q35` + OVMF + modern `virtio-blk-pci`):**
-  - **Footprint (release):** 100 KiB kernel virtual span (`0xffffffff80000000..0xffffffff80019000`); `initramfs.img` holding all 9 Ring-3 services totals 329,528 bytes.
-  - ACPI `MCFG` parser and syscalls `DMA_ALLOC (19)`, `MMIO_CREATE (20)`, `IRQ_ALLOC (21)` + `Mmio` mapping in `MEM_MAP`.
-  - Pure-ECAM `pci-bus` service using MSI-X (verified `00:03.0 BAR4=0xc000000000, MSI-X=true`, zero legacy `0xCF8`/`0xCFC` ports, zero AML).
-  - Reusable modern-only `virtio` 1.x `no_std` crate (split virtqueue ring, feature negotiation) and user-space `virtio-blk` driver (verified `114688 sectors (56 MiB), flush=true`).
-  - `cowfs-core` (`no_std`, zero heap allocation): BLAKE2b-256 content-addressed CoW filesystem, dual ping-pong superblocks, two flush barriers, hard per-volume quotas, snapshot/rollback, secure-zero volume deletion, and tombstone-free backward-shift hash index.
-  - User-space `cowfs` service (GPT LBA `79872`, `4096` blocks), native `fslib` client library, and `fs-test`:
-    - Write/read verify, hard quota rejection (`9000 B` rejected on `8192 B` quota), cross-volume/path-escape/forged-admin isolation, snapshot & rollback: **PASS**.
-    - Zero-trace volume deletion: exact match `vols=1, alloc_blks=15, hash_entries=1` before create and after delete: **PASS**.
-    - Reboot persistence (`run-existing`): mounted `gen=9, vols=1, used_blks=15`, verified surviving `vol1` data and absence of deleted `vol2`: **PASS**.
-    - Real `SIGKILL` power-loss loop (5 consecutive abrupt kills): every recovery mounted cleanly (`gen=5, vols=2, used_blks=18`) with zero corruption and surviving `vol1` data verified (`PASS`).
-  - Phase 2 regression tests all passing alongside storage stack (`avg=47305..51821 cycles/call`, `rogue` 6/6 rejected, `crasher` `#PF` isolated).
-  - Unit tests: `cargo test --workspace` passing `11/11` (`4/4` `cowfs-core`, `3/3` `myos-abi`, `4/4` `xtask`).
-  - On-disk format spec: `docs/cowfs-format.md`.
+### Implemented & Verified (Phases 1–4, `v0.1.0` -> `v0.4.0`)
+- **Phase 1 (`v0.1.0`, verified):** UEFI bootloader (`myos-boot`), strict ELF64 W^X loader, higher-half kernel, GOP framebuffer, COM1 serial, pure-Rust GPT+FAT32 ESP packager, Apache License 2.0.
+- **Phase 2 (`v0.2.0`, verified):** 96 KiB kernel, GDT/TSS/IDT, 4-level W^X paging, kernel heap, ACPI MADT, xAPIC + IOAPIC, 100 Hz LAPIC preemption, `syscall`/`sysretq`, capabilities with cascading revoke, synchronous IPC (`avg=39967 cycles/call` release QEMU TCG).
+- **Phase 3 (`v0.3.0`, verified):** ACPI `MCFG`/ECAM `pci-bus`, MSI-X, modern-only `virtio-blk` driver, zero-journal BLAKE2b-256 `cowfs` per-app volume filesystem (hard quotas, snapshot/rollback, zero-trace delete, reboot persistence, 5x `SIGKILL` recovery).
+- **Phase 4 (`v0.4.0`, verified at both `1280x800` and `1920x1080` on QEMU `q35` + OVMF):**
+  - Kernel FPU/SSE2 activation + per-thread `FXSAVE64`/`FXRSTOR64`, `WRITE_THROUGH` framebuffer mapping, capability-gated `IoPort` syscalls (`22`/`23`), 16-byte-aligned 8 MiB kernel heap, 64 KiB user stacks, `sys_proc_spawn` quota cap `16,384` pages (64 MiB).
+  - `display` service: double buffering, dirty-rectangle blits, 128-bit SSE2 inline-asm SIMD (AVX2 runtime-gated behind `OSXSAVE`/`XGETBV` until kernel `XSAVE`):
+    - `1920x1080` full-screen blit (`tsc_khz=3,396,464`): `55.2M–59.7M` cycles (`16.3–17.6 ms`, **~57–61.5 FPS**).
+    - `1280x800` full-screen blit (`tsc_khz=3,415,152`): `25.9M` cycles (`7.57 ms`, **~132 FPS**).
+    - Dirty-rect mouse updates: `29k–89k` cycles (`8.5–26 µs`).
+  - `input` service: modern `virtio-input` (`0x1AF4:0x1052`) + PS/2 i8042 fallback, US QWERTY + Persian (`ISIRI 9147`) layouts, `Ctrl+Space` switch, ZWNJ (`U+200C`) via `Shift+Space` or `Shift+B`.
+  - `compositor`: configurable grid (`16x9` default, live `4x3` toggle via `Ctrl+G` or IPC; `cell=120x120 margin=(0,0)` on `1920x1080`), isolated `W x H` SHM client surfaces, focus borders, full-screen z-order (`F11`), capability-isolated input routing, and crash reclamation (verified over 1,080–1,200+ frames).
+  - `text-engine` (`no_std` + `alloc`): `unicode-bidi =0.3.18` (UAX #9), `rustybuzz =0.20.1` (isolated shaping seam for future `harfrust`), `fontdue =0.9.5` (`features = ["hashbrown"]`, bounded 512-entry glyph cache), bundling `Vazirmatn-Regular.ttf` (`OFL-1.1`).
+  - Release sizes: kernel `100 KiB`; `init` `22.5 KiB`, `pci-bus` `16.5 KiB`, `display` `17.1 KiB`, `input` `21.1 KiB`, `compositor` `27.1 KiB`, `demo-color` `17.1 KiB`, `demo-crash` `17.4 KiB`, `demo-text` `889,192 B` (~`868 KiB`, incl. ~`123 KiB` font); total `initramfs.img` `1,028,368 B`.
+  - Unit tests: `cargo test --workspace` passing `11/11` (`4/4` `cowfs-core`, `2/2` `myos-abi`, `1/1` `text-engine`, `4/4` `xtask`).
+  - Protocol specification: `docs/display-protocol.md`.
 
 ### Planned
-- User-space `virtio-input` / `virtio-gpu`, `wasmi` sandboxed app runtime, Persian/English BiDi + OpenType text shaping, modular grid desktop, SMP, IPC single-lock fastpath, and AArch64 HAL backend.
-
-## Technology Stack
-
-- **Language:** Rust (nightly, verified on `1.103.0-nightly`, `edition = "2024"`, `no_std`)
-- **External Dependencies:** `uefi = "0.42.0"` (`default-features = false`) in `boot/` only. Zero external crates in all other crates.
+- Kernel `XSAVE`/`XRSTOR` (unlock AVX2 blitting), PAT Write-Combining (`WC`) for VRAM, `virtio-gpu` backend implementing `abi::display`, `harfrust` migration replacing `rustybuzz` (`RUSTSEC-2026-0206`), partial input-box commits in `demo-text`, WASM (`wasmi`) sandboxed apps, package manager, SMP, and AArch64 HAL backend.
 
 ## Build, Test & Run
 
 ```bash
+mkdir -p assets/fonts
+curl -L -o assets/fonts/Vazirmatn-Regular.ttf \
+  https://github.com/rastikerdar/vazirmatn/raw/v33.003/fonts/ttf/Vazirmatn-Regular.ttf
+curl -L -o assets/fonts/OFL-Vazirmatn.txt \
+  https://github.com/rastikerdar/vazirmatn/raw/v33.003/OFL.txt
+
 cargo test --workspace
 cargo xtask run --release
-cargo xtask run-existing --release
-timeout 25s cargo xtask run --release --headless
-timeout 25s cargo xtask run-existing --release --headless
+cargo xtask run --release --1080p
+cargo xtask run --release --1080p --virtio-input
 ```
+
+### Hotkeys
+- `Ctrl + Space`: switch keyboard layout (`US` <-> `Persian ISIRI 9147`)
+- `Shift + Space` or `Shift + B` (Persian layout): insert ZWNJ (`U+200C`)
+- `Ctrl + G`: toggle grid (`16x9` <-> `4x3`)
+- `Tab`: cycle window focus
+- `F11`: toggle full-screen on focused client
 
 ## Licensing
 
-Licensed under the Apache License, Version 2.0 (`LICENSE`). Embedded 8x8 ASCII font in `kernel/src/font.rs` is CC0-1.0.
-
-## Known Limitations
-
-- Single-core execution (BSP only), single snapshot per volume, flat filename namespace per volume.
-- `boot/` still logs `v0.2.0` cosmetically (bootloader required no functional change for Phase 3).
-- `myos-kernel` emits 9 harmless `dead_code` warnings for forward-declared diagnostic/HAL helpers.
-- The strict `fs-test` reboot assertion expects `vol2` to be absent, so it intentionally reports a mismatch if a prior `SIGKILL` interrupted the test before deleting `vol2`.
+Project code: Apache License 2.0 (`LICENSE`).
+External crates (only in `text-engine`): `unicode-bidi` (`MIT OR Apache-2.0`), `rustybuzz` (`MIT`, `RUSTSEC-2026-0206` unmaintained notice), `fontdue` (`MIT OR Apache-2.0 OR Zlib`), plus transitive `no_std` crates (`ttf-parser`, `hashbrown`, `allocator-api2`, `equivalent`, `foldhash`, `libm`, `core_maths`, `smallvec`, `bytemuck`, `unicode-*`, `bitflags`, `log`).
+Bundled font: `Vazirmatn-Regular.ttf` v33.003 (`SIL Open Font License 1.1`; Latin glyphs from Roboto, `Apache-2.0`).
 
 ---
 
@@ -59,26 +60,31 @@ Licensed under the Apache License, Version 2.0 (`LICENSE`). Embedded 8x8 ASCII f
 
 ## وضعیت قابلیت‌ها
 
-### پیاده‌سازی‌شده و تأییدشده (فازهای ۱ تا ۳ — `v0.1.0` تا `v0.3.0`)
-- **فاز ۱ (`v0.1.0`):** بوت‌لودر UEFI، کرنل Higher-Half، فریم‌بافر GOP، سریال COM1، دیسک GPT+FAT32 خالص و مجوز Apache-2.0.
-- **فاز ۲ (`v0.2.0`):** GDT/TSS/IDT، مدیریت حافظه، ACPI MADT، xAPIC/IOAPIC، تایمر Preemptive، `syscall`/`sysretq`، مدل Capability، IPC هم‌زمان و سرویس‌های تست.
-- **فاز ۳ (`v0.3.0` — تأییدشده در `--release --headless` روی QEMU `q35` + OVMF + `virtio-blk-pci` مدرن):**
-  - **حجم نهایی (Release):** کرنل ۱۰۰ کیلوبایت؛ مجموع ۹ سرویس فضای کاربر (`initramfs.img`) فقط ۳۲۹,۵۲۸ بایت.
-  - پارسر ACPI `MCFG` و سرویس `pci-bus` مبتنی بر ECAM و MSI-X (`00:03.0 BAR4=0xc000000000, MSI-X=true`).
-  - crate مستقل `virtio` (`no_std`، صرفاً virtio 1.x مدرن) و درایور فضای کاربر `virtio-blk` (`114688 sectors, 56 MiB, flush=true`).
-  - فایل‌سیستم `cowfs-core` (بدون `alloc`، CoW، Content-Addressed با BLAKE2b-256، دو Superblock، سهمیه سخت، Snapshot/Rollback، حذف بدون ردپا، و جدول هش بدون Tombstone).
-  - تمام تست‌های `fs-test` (**PASS**)، حذف بدون ردپا با تطابق دقیق `vols=1, alloc_blks=15, hash_entries=1` (**PASS**)، ماندگاری پس از ریبوت `gen=9` (**PASS**)، بازیابی سالم پس از ۵ قطع برق ناگهانی `SIGKILL` (`gen=5`, بدون هیچ خطای `Corrupt`) و تمام تست‌های فاز ۲ (**PASS**).
-  - تست‌های واحد: `cargo test --workspace` (**۱۱ از ۱۱** پاس شده).
-  - مستند قالب دیسک: `docs/cowfs-format.md`.
+- **فازهای ۱ تا ۳ (`v0.1.0` تا `v0.3.0`):** کاملاً تأییدشده (UEFI، ریزکرنل ۶۴ بیتی، IPC، Capability، `pci-bus`، `virtio-blk` و `cowfs` با بازیابی قطع برق).
+- **فاز ۴ (`v0.4.0` — تأییدشده در `1280x800` و `1920x1080` روی QEMU `q35` + OVMF):**
+  - فعال‌سازی FPU/SSE2 و `FXSAVE64`/`FXRSTOR64`، `IoPort` امن برای PS/2، فریم‌بافر `WRITE_THROUGH`، هیپ ۱۶-بایت تراز‌شده ۸ مگابایتی کرنل و پشته ۶۴ کیلوبایتی کاربر.
+  - سرویس `display` با SIMD واقعی SSE2 (double buffering + dirty rects):
+    - تمام‌صفحه **`1920x1080`**: `55.2M–59.7M` سیکل (**~۵۷ تا ۶۱.۵ FPS** در `3.40 GHz` TSC).
+    - تمام‌صفحه **`1280x800`**: `25.9M` سیکل (**~۱۳۲ FPS**).
+    - آپدیت ماوس با Dirty-Rect: `29k–89k` سیکل (**۸.۵ تا ۲۶ میکروثانیه**).
+  - سرویس `input` (`virtio-input` + PS/2، چیدمان US و فارسی ISIRI 9147، تغییر با `Ctrl+Space`، نیم‌فاصله با `Shift+Space` یا `Shift+B`).
+  - `compositor` شبکه‌ای (`16x9` با سلول `120x120` و margin `(0,0)` در `1920x1080`؛ تغییر زنده به `4x3` با `Ctrl+G` یا IPC؛ `F11` تمام‌صفحه؛ بازیابی خودکار از کرش کلاینت).
+  - کتابخانه `text-engine` (`unicode-bidi =0.3.18`، `rustybuzz =0.20.1`، `fontdue =0.9.5` با `hashbrown`) و فونت `Vazirmatn-Regular.ttf` (`OFL-1.1`). حجم `demo-text` در Release: **`889,192` بایت**؛ کل `initramfs.img`: **`1,028,368` بایت**.
+  - تست‌های واحد: **`11/11`** پاس شده.
+  - مستند پروتکل: `docs/display-protocol.md`.
+
+## کلیدهای میانبر
+- `Ctrl + Space`: تغییر زبان `US <-> فارسی`
+- `Shift + Space` یا `Shift + B` (در حالت فارسی): نیم‌فاصله (`U+200C`)
+- `Ctrl + G`: تغییر زنده شبکه `16x9 <-> 4x3`
+- `Tab`: جابه‌جایی فوکوس
+- `F11`: تمام‌صفحه
 
 ## ساخت و اجرا
 
 ```bash
 cargo test --workspace
 cargo xtask run --release
-cargo xtask run-existing --release
+cargo xtask run --release --1080p
+cargo xtask run --release --1080p --virtio-input
 ```
-
-## مجوز
-
-تحت مجوز **Apache License 2.0** (`LICENSE`) منتشر می‌شود.

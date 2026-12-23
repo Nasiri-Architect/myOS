@@ -25,14 +25,13 @@ const USER_RUSTFLAGS: &str =
 
 const USER_SERVICES: &[(&str, &str)] = &[
     ("init", "myos-init"),
-    ("server", "myos-server"),
-    ("client", "myos-client"),
-    ("rogue", "myos-rogue"),
-    ("crasher", "myos-crasher"),
     ("pci-bus", "myos-pci-bus"),
-    ("virtio-blk", "myos-virtio-blk"),
-    ("cowfs", "myos-cowfs"),
-    ("fs-test", "myos-fs-test"),
+    ("display", "myos-display"),
+    ("input", "myos-input"),
+    ("compositor", "myos-compositor"),
+    ("demo-color", "myos-demo-color"),
+    ("demo-text", "myos-demo-text"),
+    ("demo-crash", "myos-demo-crash"),
 ];
 
 struct VecBlockDev {
@@ -65,6 +64,8 @@ struct CliOptions {
     headless: bool,
     gdb: bool,
     debug_int: bool,
+    res_1080p: bool,
+    virtio_input: bool,
 }
 
 enum Subcommand {
@@ -93,12 +94,16 @@ fn parse_args() -> Result<CliOptions, String> {
     let mut headless = false;
     let mut gdb = false;
     let mut debug_int = false;
+    let mut res_1080p = false;
+    let mut virtio_input = false;
     for arg in args {
         match arg.as_str() {
             "--release" => release = true,
             "--headless" => headless = true,
             "--gdb" => gdb = true,
             "--debug-int" => debug_int = true,
+            "--1080p" => res_1080p = true,
+            "--virtio-input" => virtio_input = true,
             other => return Err(format!("Unknown flag: {other}")),
         }
     }
@@ -108,6 +113,8 @@ fn parse_args() -> Result<CliOptions, String> {
         headless,
         gdb,
         debug_int,
+        res_1080p,
+        virtio_input,
     })
 }
 
@@ -117,8 +124,8 @@ fn print_help() {
     println!("  cargo xtask build [--release]");
     println!("  cargo xtask package [--release]");
     println!("  cargo xtask format-disk [--release]");
-    println!("  cargo xtask run [--release] [--headless] [--gdb] [--debug-int]");
-    println!("  cargo xtask run-existing [--release] [--headless] [--gdb] [--debug-int]");
+    println!("  cargo xtask run [--release] [--headless] [--gdb] [--debug-int] [--1080p] [--virtio-input]");
+    println!("  cargo xtask run-existing [--release] [--headless] [--1080p] [--virtio-input]");
 }
 
 fn workspace_root() -> PathBuf {
@@ -137,8 +144,7 @@ fn workspace_root() -> PathBuf {
             }
         }
     }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir.parent().unwrap().to_path_buf()
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
 }
 
 fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
@@ -202,6 +208,7 @@ fn build_artifacts(root: &Path, release: bool) -> Result<(PathBuf, PathBuf, Path
     }
     run_checked(&mut kernel_cmd, "cargo build myos-kernel")?;
 
+    // Include `alloc` in user build-std for `unicode-bidi`, `rustybuzz`, and `fontdue`.
     let user_target_dir = root.join("target").join("user");
     let mut user_cmd = Command::new(cargo_bin());
     user_cmd
@@ -213,7 +220,7 @@ fn build_artifacts(root: &Path, release: bool) -> Result<(PathBuf, PathBuf, Path
             "--target",
             "x86_64-unknown-none",
             "-Z",
-            "build-std=core,compiler_builtins",
+            "build-std=core,alloc,compiler_builtins",
             "-Z",
             "build-std-features=compiler-builtins-mem",
         ]);
@@ -223,7 +230,7 @@ fn build_artifacts(root: &Path, release: bool) -> Result<(PathBuf, PathBuf, Path
     if release {
         user_cmd.arg("--release");
     }
-    run_checked(&mut user_cmd, "cargo build user services")?;
+    run_checked(&mut user_cmd, "cargo build user desktop services")?;
 
     let stage_dir = root.join("target").join("initramfs-stage");
     fs::create_dir_all(&stage_dir).map_err(|e| format!("mkdir stage: {e}"))?;
@@ -235,6 +242,7 @@ fn build_artifacts(root: &Path, release: bool) -> Result<(PathBuf, PathBuf, Path
             .join(profile_dir)
             .join(pkg);
         let bytes = read_user_elf_slim(&bin_path, &stage_dir, arch_name)?;
+        println!("[xtask] Module {arch_name}: {} bytes", bytes.len());
         modules.push((arch_name, bytes));
     }
 
@@ -282,9 +290,7 @@ fn assemble_disk(root: &Path, boot_efi: &Path, kernel_elf: &Path, initramfs_img:
     fs::write(&out, &gpt_disk).map_err(|e| format!("write disk: {e}"))?;
 
     println!(
-        "[xtask] Assembled GPT disk (ESP {} MiB + cowfs {} MiB): {} ({} bytes, initramfs={} bytes)",
-        ESP_SIZE_MIB,
-        COWFS_SIZE_MIB,
+        "[xtask] Assembled GPT disk: {} ({} bytes, initramfs={} bytes)",
         out.display(),
         gpt_disk.len(),
         initramfs_bytes.len()
@@ -298,12 +304,17 @@ fn run_qemu(root: &Path, disk_path: &Path, opts: &CliOptions) -> Result<(), Stri
     fs::copy(&fw.vars_path, &ovmf_vars_copy).map_err(|e| format!("copy OVMF_VARS: {e}"))?;
 
     let mut cmd = Command::new("qemu-system-x86_64");
-    cmd.args(["-machine", "q35", "-m", "256M", "-smp", "1"]);
+    cmd.args(["-machine", "q35", "-m", "512M", "-smp", "1"]);
     cmd.arg("-drive").arg(format!("if=pflash,format=raw,readonly=on,file={}", fw.code_path.display()));
     cmd.arg("-drive").arg(format!("if=pflash,format=raw,file={}", ovmf_vars_copy.display()));
-    // Pure modern virtio 1.x PCI block device (legacy/transitional disabled).
     cmd.arg("-drive").arg(format!("if=none,id=osdisk,format=raw,file={}", disk_path.display()));
     cmd.args(["-device", "virtio-blk-pci,drive=osdisk,disable-legacy=on,disable-modern=off"]);
+    if opts.res_1080p {
+        cmd.args(["-vga", "none", "-device", "bochs-display,xres=1920,yres=1080"]);
+    }
+    if opts.virtio_input {
+        cmd.args(["-device", "virtio-keyboard-pci,disable-legacy=on,disable-modern=off"]);
+    }
     cmd.args(["-serial", "stdio"]);
 
     if opts.headless {
@@ -316,7 +327,7 @@ fn run_qemu(root: &Path, disk_path: &Path, opts: &CliOptions) -> Result<(), Stri
         cmd.args(["-d", "int,cpu_reset", "-no-reboot"]);
     }
 
-    println!("[xtask] Launching QEMU (q35 + OVMF + modern virtio-blk-pci)");
+    println!("[xtask] Launching QEMU (q35 + OVMF + 512M RAM)");
     run_checked(&mut cmd, "qemu-system-x86_64")
 }
 
@@ -338,10 +349,7 @@ fn run() -> Result<(), String> {
 
     let (boot_efi, kernel_elf, initramfs_img) = build_artifacts(&root, opts.release)?;
     match opts.command {
-        Subcommand::Build => {
-            println!("[xtask] Built boot, kernel, and initramfs");
-            Ok(())
-        }
+        Subcommand::Build => Ok(()),
         Subcommand::Package | Subcommand::FormatDisk => {
             let _ = assemble_disk(&root, &boot_efi, &kernel_elf, &initramfs_img)?;
             Ok(())

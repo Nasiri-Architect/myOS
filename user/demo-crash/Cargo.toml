@@ -1,0 +1,17 @@
+# user/demo-crash/Cargo.toml
+[package]
+name = "myos-demo-crash"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "myos-demo-crash"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+userlib = { path = "../../userlib" }

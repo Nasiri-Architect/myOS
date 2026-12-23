@@ -9,25 +9,33 @@ members = [
     "cowfs-core",
     "userlib",
     "fslib",
+    "text-engine",
     "user/init",
+    "user/pci-bus",
+    "user/virtio-blk",
+    "user/cowfs",
+    "user/display",
+    "user/input",
+    "user/compositor",
+    "user/demo-color",
+    "user/demo-text",
+    "user/demo-crash",
     "user/server",
     "user/client",
     "user/rogue",
     "user/crasher",
-    "user/pci-bus",
-    "user/virtio-blk",
-    "user/cowfs",
     "user/fs-test",
     "xtask",
 ]
 default-members = [
     "abi",
     "cowfs-core",
+    "text-engine",
     "xtask",
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 authors = ["MyOS Contributors"]
 license = "Apache-2.0"

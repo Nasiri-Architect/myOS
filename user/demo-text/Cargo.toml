@@ -1,0 +1,18 @@
+# user/demo-text/Cargo.toml
+[package]
+name = "myos-demo-text"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "myos-demo-text"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+text-engine = { path = "../../text-engine" }
+userlib = { path = "../../userlib" }

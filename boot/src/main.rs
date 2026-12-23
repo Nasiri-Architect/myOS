@@ -30,8 +30,6 @@ const MIN_REGION_CAPACITY: usize = 256;
 const PAGE_TABLE_POOL_MIN_PAGES: usize = 64;
 const PAGE_TABLE_POOL_SLACK_PAGES: usize = 32;
 
-/// Tracks ExitBootServices explicitly because `uefi::boot::are_boot_services_active`
-/// is `pub(crate)` in `uefi 0.42.0`.
 static BOOT_SERVICES_EXITED: AtomicBool = AtomicBool::new(false);
 
 #[repr(C, align(8))]
@@ -73,8 +71,7 @@ impl OwnedPages {
 impl Drop for OwnedPages {
     fn drop(&mut self) {
         if !BOOT_SERVICES_EXITED.load(Ordering::Acquire) {
-            // SAFETY: Pages were allocated via `boot::allocate_pages`, boot services are
-            // still active, and this instance uniquely owns them.
+            // SAFETY: Pages were allocated via `boot::allocate_pages` while boot services active.
             let _ = unsafe { boot::free_pages(self.ptr, self.pages) };
         }
     }
@@ -101,8 +98,6 @@ fn page_count_for(bytes: u64) -> Result<usize, &'static str> {
     usize::try_from(pages).map_err(|_| "Page count does not fit usize")
 }
 
-/// Reads a regular file from the boot ESP via standard UEFI `SimpleFileSystem` to stay
-/// compatible with firmware image loading and future Secure Boot signing.
 fn read_esp_file(path: &CStr16, label: &str) -> Result<(OwnedPages, usize), &'static str> {
     let sfs_handle = boot::image_handle();
     let mut sfs = boot::get_image_file_system(sfs_handle)
@@ -158,9 +153,7 @@ fn read_esp_file(path: &CStr16, label: &str) -> Result<(OwnedPages, usize), &'st
 fn query_framebuffer() -> Result<FramebufferInfo, &'static str> {
     let handle = boot::get_handle_for_protocol::<GraphicsOutput>()
         .map_err(|_| "UEFI GOP handle not found")?;
-    // SAFETY: `handle` comes directly from `get_handle_for_protocol`; non-exclusive
-    // `GetProtocol` avoids disconnecting firmware console drivers, and `gop` drops
-    // before ExitBootServices.
+    // SAFETY: Non-exclusive `GetProtocol` avoids disconnecting firmware console drivers.
     let mut gop = unsafe {
         boot::open_protocol::<GraphicsOutput>(
             OpenProtocolParams {
@@ -217,8 +210,7 @@ fn find_runtime_services_phys() -> u64 {
     let Some(st) = uefi::table::system_table_raw() else {
         return 0;
     };
-    // SAFETY: Called before `ExitBootServices`, so the global System Table pointer is
-    // valid and aligned; only the raw pointer address is copied.
+    // SAFETY: Called before `ExitBootServices`.
     unsafe { st.as_ref().runtime_services as u64 }
 }
 
@@ -241,8 +233,6 @@ fn convert_memory_type(ty: MemoryType) -> MemoryRegionKind {
     }
 }
 
-/// Skip Reserved/MMIO/Unusable holes to keep page-table memory tiny on real hardware
-/// and QEMU q35 (which exposes a 12 GiB Reserved block at 0x00fd_0000_0000).
 fn should_direct_map(kind: MemoryRegionKind) -> bool {
     !matches!(
         kind,
@@ -262,17 +252,16 @@ fn estimate_pt_pool_pages(
     let kernel_pts =
         usize::try_from((kernel_span_size.div_ceil(PAGE_SIZE)).div_ceil(512)).unwrap_or(16);
     let ram_pds = mmap_entry_count.saturating_mul(2);
-    let estimated = ram_pds
+    ram_pds
         .saturating_add(fb_pts)
         .saturating_add(kernel_pts)
-        .saturating_add(PAGE_TABLE_POOL_SLACK_PAGES);
-    estimated.max(PAGE_TABLE_POOL_MIN_PAGES)
+        .saturating_add(PAGE_TABLE_POOL_SLACK_PAGES)
+        .max(PAGE_TABLE_POOL_MIN_PAGES)
 }
 
 fn boot_main() -> Result<(), &'static str> {
     serial::init();
-    log_str("MyOS UEFI bootloader v0.2.0 starting");
-
+    log_str("MyOS UEFI bootloader v0.4.0 starting");
     let _ = boot::set_watchdog_timer(0, 0x10000, None);
 
     let (kernel_file_pages, kernel_file_len) =
@@ -319,7 +308,6 @@ fn boot_main() -> Result<(), &'static str> {
     let stack_pages = OwnedPages::alloc_zeroed(KERNEL_STACK_PAGES as usize)?;
     let boot_info_pages = OwnedPages::alloc_zeroed(1)?;
     let gdt_pages = OwnedPages::alloc_zeroed(1)?;
-
     let mut fb_info = query_framebuffer()?;
     {
         let mut s = serial::Serial;
@@ -374,8 +362,7 @@ fn boot_main() -> Result<(), &'static str> {
     log_str("Exiting UEFI Boot Services...");
     BOOT_SERVICES_EXITED.store(true, Ordering::Release);
 
-    // SAFETY: All UEFI protocol handles and memory-map buffers were dropped above;
-    // no UEFI boot service or stdout API is called past this point.
+    // SAFETY: All UEFI protocol handles and memory-map buffers were dropped above.
     let final_map = unsafe { boot::exit_boot_services(Some(MemoryType::LOADER_DATA)) };
 
     // SAFETY: `regions_phys` owns `region_pages_count` zeroed 4 KiB pages surviving exit.
@@ -420,7 +407,6 @@ fn boot_main() -> Result<(), &'static str> {
     };
 
     let handoff = arch::target::prepare_handoff(pt_layout)?;
-
     let boot_info = BootInfo {
         magic: BOOT_INFO_MAGIC,
         version: BOOT_INFO_VERSION,
