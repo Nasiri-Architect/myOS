@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "cowfs-core"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "ed25519-compact"
@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "fslib"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "myos-abi",
  "userlib",
@@ -100,11 +100,11 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "myos-abi"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "myos-boot"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "myos-abi",
  "uefi",
@@ -112,14 +112,14 @@ dependencies = [
 
 [[package]]
 name = "myos-client"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "userlib",
 ]
 
 [[package]]
 name = "myos-compositor"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "myos-abi",
  "userlib",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "myos-cowfs"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cowfs-core",
  "myos-abi",
@@ -136,28 +136,28 @@ dependencies = [
 
 [[package]]
 name = "myos-crasher"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "userlib",
 ]
 
 [[package]]
 name = "myos-demo-color"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "userlib",
 ]
 
 [[package]]
 name = "myos-demo-crash"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "userlib",
 ]
 
 [[package]]
 name = "myos-demo-text"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "text-engine",
  "userlib",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "myos-display"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "myos-abi",
  "userlib",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "myos-fs-test"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "fslib",
  "userlib",
@@ -181,14 +181,15 @@ dependencies = [
 
 [[package]]
 name = "myos-init"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
+ "fslib",
  "userlib",
 ]
 
 [[package]]
 name = "myos-input"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "myos-abi",
  "userlib",
@@ -197,14 +198,14 @@ dependencies = [
 
 [[package]]
 name = "myos-kernel"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "myos-abi",
 ]
 
 [[package]]
 name = "myos-os-panel"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "myos-abi",
  "text-engine",
@@ -213,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "myos-pci-bus"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "userlib",
  "virtio",
@@ -221,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "myos-pkgmgr"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "fslib",
  "myos-abi",
@@ -231,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "myos-portal"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "myos-abi",
  "userlib",
@@ -239,21 +240,21 @@ dependencies = [
 
 [[package]]
 name = "myos-rogue"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "userlib",
 ]
 
 [[package]]
 name = "myos-server"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "userlib",
 ]
 
 [[package]]
 name = "myos-virtio-blk"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "userlib",
  "virtio",
@@ -261,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "myos-wasm-host"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "myos-abi",
  "pkg-format",
@@ -272,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "pkg-format"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ed25519-compact",
 ]
@@ -358,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "text-engine"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "fontdue",
  "rustybuzz",
@@ -463,14 +464,14 @@ checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
 
 [[package]]
 name = "userlib"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "myos-abi",
 ]
 
 [[package]]
 name = "virtio"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "wasmi"
@@ -520,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cowfs-core",
  "myos-abi",

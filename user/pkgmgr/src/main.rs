@@ -2,28 +2,27 @@
 #![no_std]
 #![no_main]
 
-//! Immutable system package manager service.
-//!
-//! Verifies Ed25519 signatures against the user's local public key, creates per-app
-//! `cowfs` volumes enforcing hard quotas, records grants in persistent system volume 1,
-//! and performs zero-residue uninstalls backed by `cowfs::scan_stats`.
+//! Immutable system package manager service using private per-volume SHM buffers.
 
 extern crate alloc;
 
-use fslib::{create_volume, delete_volume, open_volume, read_file, scan_stats, write_file};
+use fslib::{
+    bind_volume_shm, close_volume, create_volume, delete_volume, open_volume, read_file,
+    scan_stats, write_file,
+};
 use myos_abi::{fs, pkgmgr};
 use pkg_format::{PKG_HEADER_SIZE, verify_and_parse};
 use userlib::{
-    CAP_NONE, UserHeap, cap_drop, ipc_recv, ipc_reply, mem_create, mem_map, rights, uprintln,
-    user_entry,
+    CAP_NONE, UserHeap, cap_drop, ipc_recv, ipc_reply, mem_create, mem_map, mem_unmap, rights,
+    uprintln, user_entry,
 };
 
 #[global_allocator]
 static HEAP: UserHeap = UserHeap::uninit();
 
 const HEAP_VA: u64 = 0x0000_0000_7000_0000;
-const HEAP_PAGES: u64 = 1024; // 4 MiB isolated heap for manifest/Ed25519 verification.
-const PKG_STRIDE: u64 = 0x0000_0000_0010_0000; // 1 MiB VA window per package.
+const HEAP_PAGES: u64 = 1024;
+const PKG_STRIDE: u64 = 0x0000_0000_0010_0000;
 const REG_FILE: &str = "registry.bin";
 const REG_RECORD_SIZE: usize = 24;
 
@@ -97,10 +96,6 @@ fn pkgmgr_main(_arg0: u64) -> i64 {
     }
 
     assert_eq!(
-        mem_map(pkgmgr::SLOT_SELF, pkgmgr::SLOT_FS_SHM, fs::FS_SHM_VA, rights::READ | rights::WRITE),
-        0
-    );
-    assert_eq!(
         mem_map(pkgmgr::SLOT_SELF, pkgmgr::SLOT_PUBKEY_MEM, pkgmgr::PUBKEY_VA, rights::READ),
         0
     );
@@ -114,12 +109,13 @@ fn pkgmgr_main(_arg0: u64) -> i64 {
 
     let trusted_pubkey: [u8; 32] = unsafe { *(pkgmgr::PUBKEY_VA as *const [u8; 32]) };
 
-    // Persistent system registry lives in reserved `cowfs` volume 1.
     if open_volume(pkgmgr::SLOT_FS_ADMIN_EP, 1, pkgmgr::SLOT_SYS_VOL).is_err() {
         let vid = create_volume(pkgmgr::SLOT_FS_ADMIN_EP, 64 * 1024).expect("create sys vol 1");
         assert_eq!(vid, 1);
         open_volume(pkgmgr::SLOT_FS_ADMIN_EP, 1, pkgmgr::SLOT_SYS_VOL).expect("open sys vol 1");
     }
+    bind_volume_shm(pkgmgr::SLOT_SYS_VOL, pkgmgr::SLOT_SYS_VOL_SHM, fs::FS_SHM_VA)
+        .expect("bind sys vol private SHM");
 
     let mut reg_buf = [0u8; REG_RECORD_SIZE * pkgmgr::PKG_COUNT];
     let mut records = match read_file(pkgmgr::SLOT_SYS_VOL, fs::FS_SHM_VA, REG_FILE, &mut reg_buf) {
@@ -190,7 +186,6 @@ fn pkgmgr_main(_arg0: u64) -> i64 {
                     continue;
                 };
                 let dmask = v.manifest.declared_mask();
-                // Enforce effective = declared AND user-granted (never more!).
                 let effective = requested & dmask;
 
                 if records[idx].installed && records[idx].vol_id != 0 {
@@ -203,13 +198,24 @@ fn pkgmgr_main(_arg0: u64) -> i64 {
                 };
                 let _ = cap_drop(pkgmgr::SLOT_APP_VOL_TMP);
                 if open_volume(pkgmgr::SLOT_FS_ADMIN_EP, vol_id, pkgmgr::SLOT_APP_VOL_TMP).is_ok() {
-                    let wasm_len = v.wasm.len().min(fs::MAX_DATA_LEN);
-                    let _ = write_file(
+                    if bind_volume_shm(
                         pkgmgr::SLOT_APP_VOL_TMP,
-                        fs::FS_SHM_VA,
-                        "app.wasm",
-                        &v.wasm[..wasm_len],
-                    );
+                        pkgmgr::SLOT_APP_VOL_SHM,
+                        pkgmgr::APP_SHM_VA,
+                    )
+                    .is_ok()
+                    {
+                        let wasm_len = v.wasm.len().min(fs::MAX_DATA_LEN);
+                        let _ = write_file(
+                            pkgmgr::SLOT_APP_VOL_TMP,
+                            pkgmgr::APP_SHM_VA,
+                            "app.wasm",
+                            &v.wasm[..wasm_len],
+                        );
+                        let _ = mem_unmap(pkgmgr::SLOT_SELF, pkgmgr::APP_SHM_VA);
+                        let _ = cap_drop(pkgmgr::SLOT_APP_VOL_SHM);
+                    }
+                    let _ = close_volume(pkgmgr::SLOT_APP_VOL_TMP);
                     let _ = cap_drop(pkgmgr::SLOT_APP_VOL_TMP);
                 }
 

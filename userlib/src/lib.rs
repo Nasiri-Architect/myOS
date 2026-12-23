@@ -49,13 +49,11 @@ struct HeapInner {
     initialized: bool,
 }
 
-/// Zero-ELF-footprint 16-byte-aligned coalescing free-list heap for Ring-3 clients.
 pub struct UserHeap {
     locked: AtomicBool,
     inner: UnsafeCell<HeapInner>,
 }
 
-// SAFETY: Access to `inner` is serialized by `locked`.
 unsafe impl Sync for UserHeap {}
 
 fn heap_align_up(val: usize, align: usize) -> usize {
@@ -307,11 +305,7 @@ pub fn mem_create(pages: u64, dst_slot: u32) -> i64 {
 
 pub fn dma_alloc(pages: u64, dst_slot: u32) -> Result<u64, i64> {
     let r = raw_syscall(nr::DMA_ALLOC, pages, dst_slot as u64, 0, 0, 0, 0);
-    if r.status == 0 {
-        Ok(r.r0)
-    } else {
-        Err(r.status)
-    }
+    if r.status == 0 { Ok(r.r0) } else { Err(r.status) }
 }
 
 pub fn mmio_create(pci_root_slot: u32, phys_base: u64, pages: u64, dst_slot: u32) -> i64 {
@@ -338,11 +332,7 @@ pub fn irq_alloc(pci_root_slot: u32, dst_slot: u32) -> Result<(u32, u32), i64> {
 
 pub fn ioport_read_u8(slot: u32, port: u16) -> Result<u8, i64> {
     let r = raw_syscall(nr::IOPORT_READ, slot as u64, port as u64, 0, 0, 0, 0);
-    if r.status == 0 {
-        Ok(r.r0 as u8)
-    } else {
-        Err(r.status)
-    }
+    if r.status == 0 { Ok(r.r0 as u8) } else { Err(r.status) }
 }
 
 pub fn ioport_write_u8(slot: u32, port: u16, val: u8) -> i64 {
@@ -431,6 +421,10 @@ pub fn proc_spawn(
     }
 }
 
+pub fn proc_kill(proc_slot: u32, exit_code: i64) -> i64 {
+    raw_syscall(nr::PROC_KILL, proc_slot as u64, exit_code as u64, 0, 0, 0, 0).status
+}
+
 pub fn thread_create(
     proc_slot: u32,
     entry: u64,
@@ -447,11 +441,7 @@ pub fn thread_create(
         priority,
         0,
     );
-    if r.status == 0 {
-        Ok(r.r0)
-    } else {
-        Err(r.status)
-    }
+    if r.status == 0 { Ok(r.r0) } else { Err(r.status) }
 }
 
 pub fn ipc_send(ep_slot: u32, label: u64, w0: u64, w1: u64, w2: u64, send_cap: u32) -> i64 {
